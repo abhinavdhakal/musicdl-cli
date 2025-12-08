@@ -1,6 +1,6 @@
 {
   "name": "musicdl-cli",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "description": "A simple cli tool to download your favourite music/album/playlist from Spotify.",
   "main": "index.js",
   "scripts": {
@@ -13,7 +13,6 @@
   "author": "Abhinav Dhakal (https://abhinavdhakal.github.io)",
   "license": "ISC",
   "dependencies": {
-    "@distube/ytdl-core": "^4.16.12",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "@yimura/scraper": "^1.2.4",
     "axios": "^1.6.0",
@@ -25,9 +24,7 @@
     "fluent-ffmpeg": "^2.1.2",
     "inquirer": "^8.2.6",
     "last-fm": "^5.3.0",
-    "play-dl": "^1.9.7",
-    "spotify-web-api-node": "^5.0.2",
-    "youtubei.js": "^16.0.1"
+    "spotify-web-api-node": "^5.0.2"
   },
   "bin": {
     "musicdl-cli": "bin/index.js"

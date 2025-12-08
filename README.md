@@ -9,13 +9,19 @@ It uses freely available music videos as the audio source and Spotify API for pl
 
 ## Requirements
 
-- **Node.js** v18+ (uses native fetch internally)
-- **yt-dlp** - Required for reliable YouTube downloads
+- **Node.js** v18+
+- **yt-dlp** - Required for downloading audio from YouTube
   ```bash
   # macOS (Homebrew)
   brew install yt-dlp
 
-  # Windows/Linux (pip)
+  # Arch Linux
+  sudo pacman -S yt-dlp
+
+  # Debian/Ubuntu
+  sudo apt install yt-dlp
+
+  # Windows/Other (pip)
   pip install yt-dlp
   ```
 
@@ -120,6 +126,12 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.4.0
+- **Breaking**: `yt-dlp` is now required (removed unreliable fallback methods)
+- **Improved**: Clear error message with install instructions if `yt-dlp` is missing
+- **Removed**: Unused dependencies (@distube/ytdl-core, play-dl, youtubei.js)
+- **Smaller**: Reduced package size by removing broken YouTube libraries
 
 ### v3.3.0
 - **Fixed**: YouTube download reliability - now uses `yt-dlp` as primary download method with multiple fallbacks

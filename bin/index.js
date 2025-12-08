@@ -9,9 +9,6 @@ const cliProgress = require("cli-progress");
 const ffmpegPath = require("@ffmpeg-installer/ffmpeg").path;
 const ffmpeg = require("fluent-ffmpeg");
 ffmpeg.setFfmpegPath(ffmpegPath);
-const ytdl = require("@distube/ytdl-core");
-const { Innertube } = require("youtubei.js");
-const play = require("play-dl");
 const LastFM = require("last-fm");
 const appPrefix = "musicdl-cli";
 const chalk = require("chalk");
@@ -28,6 +25,16 @@ const lastfm = new LastFM("43cc7377dd1e2dc13bf74948df183dd7", {
 });
 
 const args = [...process.argv];
+
+// Check for yt-dlp dependency
+function checkYtDlp() {
+  try {
+    execSync("yt-dlp --version", { stdio: "pipe" });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 // Add help command
 let helpCmd = args.indexOf("-h") !== -1 || args.indexOf("--help") !== -1;
@@ -49,7 +56,11 @@ Examples:
   musicdl-cli -l "shape of you"
 
 Requirements:
-  - yt-dlp: Install with 'brew install yt-dlp' (macOS) or 'pip install yt-dlp'
+  - yt-dlp: Required for downloading audio from YouTube
+    • macOS:       brew install yt-dlp
+    • Arch Linux:  sudo pacman -S yt-dlp
+    • Debian/Ubuntu: sudo apt install yt-dlp
+    • Windows/Other: pip install yt-dlp
   - ffmpeg: Bundled with the package
 
 Configuration:
@@ -59,6 +70,23 @@ Configuration:
 Debug logs are stored at: ~/.config/musicdl-cli/musicdl-cli.log
 `);
   process.exit(0);
+}
+
+// Check yt-dlp before proceeding (skip for -c and -h flags)
+if (args.indexOf("-c") === -1 && !helpCmd) {
+  if (!checkYtDlp()) {
+    console.log(chalk.red("\n✖ ERROR: yt-dlp is not installed!\n"));
+    console.log(
+      chalk.yellow("yt-dlp is required to download audio from YouTube.\n")
+    );
+    console.log(chalk.white("Install it using one of these commands:\n"));
+    console.log(chalk.cyan("  macOS:         brew install yt-dlp"));
+    console.log(chalk.cyan("  Arch Linux:    sudo pacman -S yt-dlp"));
+    console.log(chalk.cyan("  Debian/Ubuntu: sudo apt install yt-dlp"));
+    console.log(chalk.cyan("  Windows/Other: pip install yt-dlp"));
+    console.log(chalk.white("\nThen run musicdl-cli again.\n"));
+    process.exit(1);
+  }
 }
 
 let configFile = configPath();
@@ -337,139 +365,32 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     song.link ? "green" : "red"
   );
 
+  if (!song.link) {
+    log(`No YouTube link found for "${song.fullTitle}"`, "red");
+    bars[currID].update(100);
+    spotifyObj.failed.push(song.fullTitle);
+    downloadAndSave(spotifyObj, dir, currID);
+    return;
+  }
+
   fs.writeFileSync(path.join(dir, "process.json"), JSON.stringify(spotifyObj));
 
   try {
-    let audioStream;
-    let audioBitrate = 128;
-    let useYtDlp = false;
     let tempFile = path.join(dir, `temp_${Date.now()}.webm`);
 
-    // Check if yt-dlp is available and try it first (most reliable)
-    try {
-      execSync("which yt-dlp || where yt-dlp", { stdio: "ignore" });
-      log(`[DEBUG] Trying yt-dlp for download...`, "blue");
+    // Use yt-dlp to download audio
+    log(`[DEBUG] Downloading with yt-dlp...`, "blue");
+    const ytDlpCmd = `yt-dlp -f "bestaudio" -o "${tempFile}" --no-playlist "${song.link}"`;
+    log(`[DEBUG] Running: ${ytDlpCmd}`, "blue");
 
-      // Use yt-dlp to download audio
-      const ytDlpCmd = `yt-dlp -f "bestaudio" -o "${tempFile}" --no-playlist "${song.link}"`;
-      log(`[DEBUG] Running: ${ytDlpCmd}`, "blue");
+    execSync(ytDlpCmd, { stdio: "pipe" });
 
-      execSync(ytDlpCmd, { stdio: "pipe" });
-
-      if (fs.existsSync(tempFile)) {
-        log(`[DEBUG] yt-dlp download successful`, "green");
-        audioStream = fs.createReadStream(tempFile);
-        useYtDlp = true;
-        audioBitrate = 192;
-      } else {
-        throw new Error("yt-dlp failed to create output file");
-      }
-    } catch (ytDlpErr) {
-      log(
-        `[DEBUG] yt-dlp failed or not available: ${ytDlpErr.message}`,
-        "yellow"
-      );
-
-      // Try play-dl first (most reliable currently)
-      try {
-        log(`[DEBUG] Trying play-dl for download...`, "blue");
-
-        const streamInfo = await play.stream(song.link);
-        audioStream = streamInfo.stream;
-        audioBitrate = streamInfo.type === "opus" ? 128 : 192;
-
-        log(`[DEBUG] play-dl stream type: ${streamInfo.type}`, "blue");
-        log(`[DEBUG] play-dl download stream created successfully`, "green");
-      } catch (playErr) {
-        log(
-          `[DEBUG] play-dl failed: ${playErr.message}, trying youtubei.js...`,
-          "yellow"
-        );
-
-        // Try youtubei.js second
-        try {
-          log(`[DEBUG] Trying youtubei.js for download...`, "blue");
-          const yt = await Innertube.create();
-          const videoId = song.link.match(/(?:v=|\/)([a-zA-Z0-9_-]{11})/)?.[1];
-
-          if (!videoId) throw new Error("Could not extract video ID");
-
-          const info = await yt.getBasicInfo(videoId);
-          log(`[DEBUG] Video Title: ${info.basic_info.title}`, "blue");
-          log(`[DEBUG] Duration: ${info.basic_info.duration}s`, "blue");
-
-          const format = info.streaming_data?.adaptive_formats
-            ?.filter((f) => f.mime_type?.includes("audio"))
-            ?.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))?.[0];
-
-          if (format) {
-            audioBitrate = Math.floor((format.bitrate || 128000) / 1000);
-            log(`[DEBUG] Audio Bitrate: ${audioBitrate}kbps`, "blue");
-            log(`[DEBUG] Audio Format: ${format.mime_type}`, "blue");
-          }
-
-          const stream = await yt.download(videoId, {
-            type: "audio",
-            quality: "best",
-          });
-
-          audioStream = Readable.fromWeb(stream);
-          log(
-            `[DEBUG] youtubei.js download stream created successfully`,
-            "green"
-          );
-        } catch (ytErr) {
-          log(
-            `[DEBUG] youtubei.js failed: ${ytErr.message}, trying ytdl-core...`,
-            "yellow"
-          );
-
-          // Fallback to ytdl-core
-          const options = {
-            quality: "highestaudio",
-            requestOptions: {
-              headers: {
-                "User-Agent":
-                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              },
-            },
-          };
-
-          let info;
-          for (let attempt = 1; attempt <= 3; attempt++) {
-            try {
-              info = await ytdl.getInfo(song.link);
-              break;
-            } catch (e) {
-              log(`[DEBUG] Attempt ${attempt} failed: ${e.message}`, "yellow");
-              if (attempt === 3) throw e;
-              await new Promise((resolve) => setTimeout(resolve, 1000));
-            }
-          }
-
-          log(
-            `[DEBUG] Available formats: ${
-              info.formats ? info.formats.length : 0
-            }`,
-            "blue"
-          );
-
-          let highestFormat = ytdl.chooseFormat(info.formats, {
-            quality: "highestaudio",
-          });
-
-          log(
-            `[DEBUG] Chosen format: ${
-              highestFormat ? highestFormat.mimeType : "None"
-            }`,
-            highestFormat ? "green" : "red"
-          );
-
-          audioStream = ytdl(song.link, { ...options, format: highestFormat });
-          audioBitrate = highestFormat.audioBitrate || 128;
-        }
-      }
+    if (!fs.existsSync(tempFile)) {
+      throw new Error("yt-dlp failed to create output file");
     }
+
+    log(`[DEBUG] yt-dlp download successful`, "green");
+    let audioStream = fs.createReadStream(tempFile);
 
     let filepath;
     if (spotifyObj.type == "track") {
@@ -483,10 +404,10 @@ async function downloadAndSave(spotifyObj, dir, currID) {
       spotifyObj,
       song,
       filepath,
-      audioBitrate,
+      192,
       dir,
       currID,
-      useYtDlp ? tempFile : null
+      tempFile
     );
   } catch (err) {
     log(`Download failed for "${song.fullTitle}": ${err.message}`, "red");
