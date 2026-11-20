@@ -2,7 +2,7 @@
 "use strict";
 
 const { Readable } = require("stream");
-const { execSync, spawn } = require("child_process");
+const { execSync, execFileSync, spawn } = require("child_process");
 const Scraper = require("@yimura/scraper").default;
 const ID3Writer = require("browser-id3-writer");
 const cliProgress = require("cli-progress");
@@ -267,7 +267,10 @@ function startDownload(link) {
     });
 
     // For resuming a download
-    if (fs.existsSync(path.join(dir, "process.json"))) {
+    // No terminal attached (run from a script/service): don't prompt, start a fresh download
+    if (fs.existsSync(path.join(dir, "process.json")) && !process.stdin.isTTY) {
+      log("Not a terminal: previous download state ignored (no resume prompt)", "yellow");
+    } else if (fs.existsSync(path.join(dir, "process.json"))) {
       try {
         const questions = [
           {
@@ -354,7 +357,12 @@ async function downloadAndSave(spotifyObj, dir, currID) {
       const ytDlpCmd = `yt-dlp -f "bestaudio" -o "${tempFile}" --no-playlist "${song.link}"`;
       log(`[DEBUG] Running: ${ytDlpCmd}`, "blue");
 
-      execSync(ytDlpCmd, { stdio: "pipe" });
+      try {
+        execSync(ytDlpCmd, { stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
+      } catch (e) {
+        log(`[DEBUG] yt-dlp stderr: ${String(e.stderr || "").slice(-800)}`, "red");
+        throw e;
+      }
 
       if (fs.existsSync(tempFile)) {
         log(`[DEBUG] yt-dlp download successful`, "green");
@@ -806,6 +814,27 @@ async function getYtLink(song) {
       "red"
     );
     if (err.stack) log(`[DEBUG] Error stack:\n${err.stack}`, "red");
+  }
+
+  // Fallback: the scraper breaks whenever YouTube changes its page; yt-dlp's search is maintained
+  if (!link) {
+    try {
+      const query = `${song.artist[0]} - ${song.title} official audio`;
+      log(`[DEBUG] Scraper found nothing, trying yt-dlp search...`, "yellow");
+      const out = execFileSync(
+        "yt-dlp",
+        ["--no-warnings", "--flat-playlist", "--print", "%(id)s\t%(duration)s", "ytsearch1:" + query],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60000 }
+      ).trim().split("\n")[0];
+      const [id, dur] = (out || "").split("\t");
+      if (id && /^[\w-]{11}$/.test(id)) {
+        link = `https://www.youtube.com/watch?v=${id}`;
+        song.ytDuration = Number(dur) ? Number(dur) * 1000 : song.ytDuration;
+        log(`[DEBUG] yt-dlp search found: ${link}`, "green");
+      }
+    } catch (err) {
+      log(`yt-dlp search failed for "${song.artist[0]} - ${song.title}": ${err.message}`, "red");
+    }
   }
 
   return link;

@@ -121,6 +121,12 @@ Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
 
+### v3.3.1
+- **Fixed**: YouTube search returning no link (scraper breaks when YouTube changes) - falls back to `yt-dlp` search
+- **Fixed**: Crash (`ERR_USE_AFTER_CLOSE`) when run without a terminal (scripts, cron, services) and an old `process.json` exists - the resume prompt is skipped and a fresh download starts
+- **Fixed**: `yt-dlp` downloads failing on large output (bigger output buffer); `yt-dlp` errors are now written to the debug log
+- **Fixed**: `package-lock.json` out of sync with `package.json` (`npm ci` failed)
+
 ### v3.3.0
 - **Fixed**: YouTube download reliability - now uses `yt-dlp` as primary download method with multiple fallbacks
 - **New**: Time-synced lyrics support via multiple APIs (lrclib.net, spotify-lyrics-api)
