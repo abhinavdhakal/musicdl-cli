@@ -114,6 +114,13 @@ module.exports = class Spotify {
     } catch (error) {
       if (error.response?.status === 400) {
         console.error("Invalid Link!");
+      } else if (error.response?.status === 404) {
+        console.error(
+          "Playlist not found. Spotify does not let apps read its own editorial/algorithmic playlists " +
+            "(e.g. Daily Mix, Discover Weekly, \"This Is ...\"); copy the songs into your own playlist first."
+        );
+      } else {
+        console.error("Spotify error: " + error.message);
       }
       return false;
     }
@@ -142,21 +149,26 @@ module.exports = class Spotify {
   }
 
   async getTrackByURL(trackURL) {
-    let regex = /(?<=https:\/\/open\.spotify\.com\/track\/)([a-zA-Z0-9]{15,})/g;
-    let trackID = trackURL.match(regex)[0];
+    // Accepts https://open.spotify.com/[intl-xx/]track/<id> and spotify:track:<id>
+    let m = trackURL.match(/(?:open\.spotify\.com\/(?:intl-[a-zA-Z-]+\/)?track\/|spotify:track:)([a-zA-Z0-9]{15,})/);
+    let trackID = m && m[1];
+    if (!trackID) return false;
     return await this.getTrack(trackID);
   }
 
   async getAlbumByURL(albumURL) {
-    let regex = /(?<=https:\/\/open\.spotify\.com\/album\/)([a-zA-Z0-9]{15,})/g;
-    let albumID = albumURL.match(regex)[0];
+    // Accepts https://open.spotify.com/[intl-xx/]album/<id> and spotify:album:<id>
+    let m = albumURL.match(/(?:open\.spotify\.com\/(?:intl-[a-zA-Z-]+\/)?album\/|spotify:album:)([a-zA-Z0-9]{15,})/);
+    let albumID = m && m[1];
+    if (!albumID) return false;
     return await this.getAlbum(albumID);
   }
 
   async getPlaylistByURL(playlistURL) {
-    let regex =
-      /(?<=https:\/\/open\.spotify\.com\/playlist\/)([a-zA-Z0-9]{15,})/g;
-    let playListID = playlistURL.match(regex)[0];
+    // Accepts https://open.spotify.com/[intl-xx/]playlist/<id> and spotify:playlist:<id>
+    let m = playlistURL.match(/(?:open\.spotify\.com\/(?:intl-[a-zA-Z-]+\/)?playlist\/|spotify:playlist:)([a-zA-Z0-9]{15,})/);
+    let playListID = m && m[1];
+    if (!playListID) return false;
     return await this.getPlaylist(playListID);
   }
 

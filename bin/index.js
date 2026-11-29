@@ -2,15 +2,19 @@
 "use strict";
 
 const { Readable } = require("stream");
-const { execSync, execFileSync, spawn } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 const Scraper = require("@yimura/scraper").default;
 const ID3Writer = require("browser-id3-writer");
 const cliProgress = require("cli-progress");
 const ffmpegPath = require("@ffmpeg-installer/ffmpeg").path;
 const ffmpeg = require("fluent-ffmpeg");
 ffmpeg.setFfmpegPath(ffmpegPath);
+process.env.YTDL_NO_UPDATE = "1"; // the update nag is noise for end users
 const ytdl = require("@distube/ytdl-core");
-const { Innertube } = require("youtubei.js");
+const { Innertube, Log: YtLog } = require("youtubei.js");
+try {
+  YtLog.setLevel(YtLog.Level.NONE); // its own warnings flood the terminal; failures are logged below
+} catch (e) {}
 const play = require("play-dl");
 const LastFM = require("last-fm");
 const appPrefix = "musicdl-cli";
@@ -27,57 +31,118 @@ const lastfm = new LastFM("43cc7377dd1e2dc13bf74948df183dd7", {
   userAgent: "MyApp/1.0.0 (http://example.com)",
 });
 
-const args = [...process.argv];
+const pkg = require("../package.json");
 
-// Add help command
-let helpCmd = args.indexOf("-h") !== -1 || args.indexOf("--help") !== -1;
-if (helpCmd) {
+// Exit codes: 0 = everything downloaded, 1 = some/all tracks failed, 2 = usage/config error
+const EXIT_FAILED = 1;
+const EXIT_USAGE = 2;
+
+/////////////////////////FOR ARGUMENTS////////////////////
+function parseArgs(argv) {
+  const opts = { query: [], lyrics: false, resume: null };
+  const needValue = (i, name) => {
+    if (argv[i + 1] === undefined || argv[i + 1].startsWith("-")) {
+      console.error(`Option ${name} needs a value. See musicdl-cli --help`);
+      process.exit(EXIT_USAGE);
+    }
+    return argv[i + 1];
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") opts.help = true;
+    else if (a === "-v" || a === "--version") opts.version = true;
+    else if (a === "-c" || a === "--config") opts.showConfig = true;
+    else if (a === "-l" || a === "--lyrics") opts.lyrics = true;
+    else if (a === "-d" || a === "--parallel") {
+      opts.parallel = Number(needValue(i, a));
+      i++;
+      if (!Number.isInteger(opts.parallel) || opts.parallel < 1) {
+        console.error("-d needs a whole number of parallel downloads (1 or more)");
+        process.exit(EXIT_USAGE);
+      }
+    } else if (a === "-o" || a === "--output") {
+      opts.output = needValue(i, a);
+      i++;
+    } else if (a === "--cookies") {
+      opts.cookies = needValue(i, a);
+      i++;
+    } else if (a === "--cookies-from-browser") {
+      opts.cookiesFromBrowser = needValue(i, a);
+      i++;
+    } else if (a === "--yt-dlp") {
+      opts.ytDlp = needValue(i, a);
+      i++;
+    } else if (a === "--resume") opts.resume = true;
+    else if (a === "--no-resume") opts.resume = false;
+    else if (a === "-y" || a === "--yes") opts.yes = true;
+    else if (a.startsWith("-") && a.length > 1 && !/^-\d/.test(a)) {
+      console.error(`Unknown option: ${a}. See musicdl-cli --help`);
+      process.exit(EXIT_USAGE);
+    } else opts.query.push(a);
+  }
+  return opts;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+
+if (opts.version) {
+  console.log(pkg.version);
+  process.exit(0);
+}
+
+if (opts.help) {
   console.log(`
-musicdl-cli - Download music from Spotify
+musicdl-cli ${pkg.version} - Download music from Spotify links or song names
 
 Usage: musicdl-cli [options] <song name or spotify URL>
 
 Options:
-  -h, --help     Show this help message
-  -c             Show config file location
-  -d <number>    Set number of parallel downloads (default: 2)
-  -l             Download lyrics (if available)
+  -h, --help                      Show this help message
+  -v, --version                   Show the version
+  -c, --config                    Show config file location
+  -d, --parallel <number>         Number of parallel downloads (default: 2)
+  -l, --lyrics                    Download lyrics (if available)
+  -o, --output <dir>              Download directory (overrides the config file)
+      --cookies <file>            YouTube cookies.txt (Netscape format) passed to yt-dlp
+      --cookies-from-browser <b>  Let yt-dlp read cookies from a browser (firefox, chrome, ...)
+      --yt-dlp <path>             Path to the yt-dlp executable
+      --resume / --no-resume      Resume an interrupted download, or start fresh, without asking
+  -y, --yes                       Never ask questions (same as --resume)
 
 Examples:
   musicdl-cli "never gonna give you up"
   musicdl-cli -d 3 "https://open.spotify.com/playlist/..."
   musicdl-cli -l "shape of you"
+  musicdl-cli --cookies ~/cookies.txt "take five dave brubeck"
 
 Requirements:
-  - yt-dlp: Install with 'brew install yt-dlp' (macOS) or 'pip install yt-dlp'
-  - ffmpeg: Bundled with the package
+  - yt-dlp (recent): 'pip install -U "yt-dlp[default]"' or 'brew install yt-dlp'
+  - a JavaScript runtime for yt-dlp (deno recommended; node also works)
+  - ffmpeg: bundled with the package
+
+If YouTube says "Sign in to confirm you're not a bot", pass cookies with
+--cookies or --cookies-from-browser (or set "cookies" in the config file).
 
 Configuration:
   Config file is stored at: ${configPath()}
-  Use this file to set your Spotify API credentials and download directory.
+  Keys: Download_Directory, spotify.clientID, spotify.clientSecret,
+        cookies, cookies_from_browser, yt_dlp_path
 
-Debug logs are stored at: ~/.config/musicdl-cli/musicdl-cli.log
+Debug logs are stored next to the config file (musicdl-cli.log).
+Exit codes: 0 all downloaded, 1 some tracks failed, 2 usage/config error.
 `);
   process.exit(0);
 }
 
 let configFile = configPath();
 
-let configCmd = args.indexOf("-c");
-if (configCmd != -1) {
-  console.log("Config file is located at: " + configFile); // Use console.log here
-  return;
+if (opts.showConfig) {
+  console.log("Config file is located at: " + configFile);
+  process.exit(0);
 }
 
-let parallelDown = args.indexOf("-d");
-let parNum;
-if (parallelDown != -1) {
-  parNum = Number(args[parallelDown + 1]);
-  args.splice(parallelDown, 2);
-}
-
-let lyricsCmd = args.indexOf("-l");
-if (lyricsCmd != -1) args.splice(lyricsCmd, 1);
+let parNum = opts.parallel;
+let lyricsCmd = opts.lyrics ? 0 : -1;
 
 /////////////////////////FOR CONFIG////////////////////
 function configPath() {
@@ -124,7 +189,7 @@ async function checkSpotifyCredentials() {
     let res = await spotifyApi.searchTrack("never gonna give you up");
     if (res.token === false) {
       log(
-        "Please provide your Spotify Client Credentials in config : " +
+        "Spotify rejected the client ID/secret (or the network is down). Check the credentials in config : " +
           configFile,
         "red"
       );
@@ -138,13 +203,83 @@ async function checkSpotifyCredentials() {
         configFile,
       "red"
     );
+    log("Get them free at https://developer.spotify.com/dashboard (see README)", "red");
     return false;
+  }
+}
+
+//////////////////////////////FOR YT-DLP ////////////////////////
+const cfg = (key) => (config.has(key) ? config.get(key) : undefined);
+const expandHome = (p) => (p && p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+
+const ytDlpBin = expandHome(opts.ytDlp || cfg("yt_dlp_path") || "yt-dlp");
+const cookiesFile = expandHome(opts.cookies || cfg("cookies"));
+const cookiesFromBrowser = opts.cookiesFromBrowser || cfg("cookies_from_browser");
+
+if (cookiesFile && !fs.existsSync(cookiesFile)) {
+  console.error("Cookies file not found: " + cookiesFile);
+  process.exit(EXIT_USAGE);
+}
+
+function commandExists(cmd) {
+  try {
+    execFileSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore" });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Version of yt-dlp (YYYY.MM.DD) or null when it is missing
+function ytDlpVersion() {
+  try {
+    return execFileSync(ytDlpBin, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30000 }).trim();
+  } catch (e) {
+    return null;
+  }
+}
+
+// Options shared by every yt-dlp call: cookies and a JS runtime for YouTube's player challenges
+function ytDlpCommonArgs() {
+  const a = [];
+  if (cookiesFile) a.push("--cookies", cookiesFile);
+  else if (cookiesFromBrowser) a.push("--cookies-from-browser", cookiesFromBrowser);
+  // yt-dlp only uses deno by default; fall back to the node that runs this tool
+  if (!commandExists("deno") && ytDlpInfo.version && ytDlpInfo.version >= "2025.11.12") {
+    a.push("--js-runtimes", "node:" + process.execPath);
+  }
+  return a;
+}
+
+const ytDlpInfo = { version: ytDlpVersion() };
+let botBlocked = false; // set when YouTube asks to sign in, for the hint at the end
+
+function isBotBlock(msg) {
+  return /confirm you.?re not a bot|sign in to confirm|login required|page needs to be reloaded/i.test(String(msg || ""));
+}
+
+function checkYtDlp() {
+  if (!ytDlpInfo.version) {
+    log(`yt-dlp not found (${ytDlpBin}). Downloads fall back to slower, less reliable methods.`, "yellow");
+    log(`Install it: pip install -U "yt-dlp[default]"  (or brew install yt-dlp)`, "yellow");
+    return;
+  }
+  const m = ytDlpInfo.version.match(/^(\d{4})\.(\d{2})\.(\d{2})/);
+  if (m) {
+    const age = (Date.now() - new Date(`${m[1]}-${m[2]}-${m[3]}`).getTime()) / 86400000;
+    if (age > 60) {
+      log(`yt-dlp ${ytDlpInfo.version} is ${Math.floor(age)} days old; YouTube changes often, update it: yt-dlp -U (or pip install -U "yt-dlp[default]")`, "yellow");
+    }
   }
 }
 
 //////////////////////////////FOR DOWNLOAD DIRECTORY ////////////////////////
 let downloadDir;
-if (config.has("Download_Directory")) {
+if (opts.output) {
+  downloadDir = path.resolve(expandHome(opts.output));
+  fs.mkdirSync(downloadDir, { recursive: true });
+  console.log("Downloading in: " + downloadDir);
+} else if (config.has("Download_Directory")) {
   downloadDir = path.join(config.get("Download_Directory"));
   if (!fs.existsSync(downloadDir)) {
     console.log("Download Directory doesn't exist: " + downloadDir); // Use console.log here
@@ -205,33 +340,70 @@ try {
 main();
 
 async function main() {
+  const query = opts.query.join(" ").trim();
+  if (!query) {
+    log("Please provide a Song Name or Spotify Playlist/Album link (see musicdl-cli --help)", "red");
+    process.exit(EXIT_USAGE);
+  }
+
   let spot = await checkSpotifyCredentials();
   if (spot == false) {
-    return;
+    process.exit(EXIT_USAGE);
   }
 
-  args.shift();
-  args.shift();
-  if (args[0] === undefined) {
-    log("Please provide a Song Name or Spotify Playlist/Album link", "red");
-    return;
-  }
+  checkYtDlp();
 
-  if (args.join().includes("open.spotify.com")) {
-    startDownload(args.join());
+  if (/open\.spotify\.com\/|^spotify:(track|album|playlist):/.test(query)) {
+    startDownload(query);
   } else {
-    let searchTrackInfos = await spotifyApi.searchTrack(args.join());
+    let searchTrackInfos = await spotifyApi.searchTrack(query);
     if (searchTrackInfos[0]) {
       startDownload("https://open.spotify.com/track/" + searchTrackInfos[0].id);
     } else {
-      log("ERROR: Couldnt find anything!", "red");
+      log("ERROR: Couldn't find anything on Spotify for: " + query, "red");
+      process.exit(EXIT_FAILED);
     }
   }
 }
 
+// Called once every worker has run out of songs
+function finish(spotifyObj, dir) {
+  try {
+    multibar.stop();
+  } catch (e) {}
+  const state = path.join(dir, "process.json");
+  // Keep the state only when a list has failures, so --resume can retry them
+  if ((spotifyObj.failed.length === 0 || spotifyObj.type === "track") && fs.existsSync(state)) fs.rmSync(state);
+  log(
+    "\nDownload Completed: " + spotifyObj.name + " (" + spotifyObj.total + " tracks)",
+    "yellow"
+  );
+  log("Successful: " + spotifyObj.completed, "green");
+  log("Failed: " + spotifyObj.failed.length, spotifyObj.failed.length ? "red" : "green");
+  spotifyObj.failed.forEach((t) => log("  - " + t, "red"));
+  if (botBlocked) {
+    log(
+      "\nYouTube blocked the download (\"Sign in to confirm you're not a bot\").\n" +
+        (cookiesFile || cookiesFromBrowser
+          ? "Your cookies were rejected or have expired: export fresh ones from a private/incognito window, then close that window.\n"
+          : "Pass YouTube cookies: --cookies cookies.txt (Netscape format) or --cookies-from-browser firefox,\n" +
+            'or set "cookies" in the config file.\n') +
+        "Also keep yt-dlp current: pip install -U \"yt-dlp[default]\"",
+      "yellow"
+    );
+  }
+  if (spotifyObj.failed.length) log("Debug log: " + logFilePath, "yellow");
+  // Last.fm/axios keep-alive sockets can hold the process open: exit explicitly
+  setTimeout(() => process.exit(spotifyObj.failed.length ? EXIT_FAILED : 0), 100);
+}
+
 function startDownload(link) {
   spotifyToArray(link).then(async (spotifyObj) => {
-    if (!spotifyObj?.songsArray) return;
+    if (!spotifyObj?.songsArray) process.exit(EXIT_FAILED);
+    if (spotifyObj.songsArray.length === 0) {
+      log("Nothing to download (no playable tracks).", "red");
+      process.exit(EXIT_FAILED);
+    }
 
     let playlistName = spotifyObj.type === "track" ? "tracks" : spotifyObj.name;
 
@@ -248,74 +420,85 @@ function startDownload(link) {
     multibar = new cliProgress.MultiBar(
       {
         stopOnComplete: true,
+        hideCursor: true,
       },
       cliProgress.Presets.rect
     );
 
-    multibar.on("stop", () => {
-      fs.rmSync(path.join(dir, "process.json"));
-      log(
-        "\nDownload Completed:" +
-          spotifyObj.name +
-          " (" +
-          spotifyObj.total +
-          " tracks)",
-        "yellow"
-      );
-      log("Successfull: " + spotifyObj.completed, "green");
-      log("Failed: " + spotifyObj.failed.length, "red");
-    });
-
-    // For resuming a download
-    // No terminal attached (run from a script/service): don't prompt, start a fresh download
-    if (fs.existsSync(path.join(dir, "process.json")) && !process.stdin.isTTY) {
-      log("Not a terminal: previous download state ignored (no resume prompt)", "yellow");
-    } else if (fs.existsSync(path.join(dir, "process.json"))) {
-      try {
-        const questions = [
-          {
-            type: "input",
-            name: "resume",
-            message: "Do you want to resume your previous download? (Y/n)",
-          },
-        ];
-
-        let ans = await inquirer.prompt(questions);
-        if (ans.resume.trim().toLowerCase() != "n") {
-          let oldSpotifyObj = fs.readFileSync(path.join(dir, "process.json"));
-          spotifyObj = JSON.parse(oldSpotifyObj);
-          console.log("Resuming previous downloads!");
-          resume(spotifyObj, dir);
-          return;
-        } else {
-          console.log("Previous downloads will be overrided!");
+    // For resuming a download. Single tracks never resume (the state is only useful for lists).
+    const statePath = path.join(dir, "process.json");
+    let wantResume = null;
+    if (spotifyObj.type !== "track" && fs.existsSync(statePath)) {
+      if (opts.resume !== null) wantResume = opts.resume;
+      else if (opts.yes) wantResume = true;
+      else if (!process.stdin.isTTY) {
+        // No terminal attached (script/service): never block on a question
+        log("Not a terminal: starting fresh (use --resume to continue the previous download)", "yellow");
+        wantResume = false;
+      } else {
+        try {
+          let ans = await inquirer.prompt([
+            {
+              type: "input",
+              name: "resume",
+              message: "Do you want to resume your previous download? (Y/n)",
+            },
+          ]);
+          wantResume = ans.resume.trim().toLowerCase() != "n";
+        } catch (err) {
+          wantResume = false;
         }
-      } catch (err) {
-        console.log(err);
       }
+    }
+    if (wantResume) {
+      try {
+        const old = JSON.parse(fs.readFileSync(statePath));
+        old.failed = [];
+        old.parNum = parNum || old.parNum || 2;
+        console.log("Resuming previous downloads!");
+        resume(old, dir);
+        return;
+      } catch (err) {
+        log("Previous download state is unreadable, starting fresh", "yellow");
+      }
+    } else if (wantResume === false) {
+      console.log("Previous downloads will be overridden!");
     }
 
     ///////
 
     if (spotifyObj.type != "track") downloadPlaylistInfos(spotifyObj, dir);
 
-    for (let i = 0; i < spotifyObj.parNum; i++) {
-      bars[i] = multibar.create(
-        100,
-        0,
-        {},
-        {
-          stopOnComplete: false,
-        }
-      );
-      downloadAndSave(spotifyObj, dir, i);
-    }
+    startWorkers(spotifyObj, dir);
   });
+}
+
+function startWorkers(spotifyObj, dir) {
+  const workers = Math.max(1, Math.min(spotifyObj.parNum || 2, spotifyObj.songsArray.length || 1));
+  spotifyObj.activeWorkers = workers;
+  for (let i = 0; i < workers; i++) {
+    bars[i] = multibar.create(100, 0, {}, { stopOnComplete: false });
+    downloadAndSave(spotifyObj, dir, i);
+  }
+}
+
+function markFailed(spotifyObj, song, dir, currID, reason) {
+  if (reason) log(`Download failed for "${song.fullTitle}": ${reason}`, "red");
+  bars[currID].update(100);
+  spotifyObj.failed.push(song.fullTitle);
+  (spotifyObj.failedSongs = spotifyObj.failedSongs || []).push(song);
+  spotifyObj.current[currID] = null;
+  try {
+    fs.writeFileSync(path.join(dir, "process.json"), JSON.stringify(spotifyObj));
+  } catch (e) {}
+  downloadAndSave(spotifyObj, dir, currID);
 }
 
 async function downloadAndSave(spotifyObj, dir, currID) {
   if (spotifyObj.songsArray.length === 0) {
     bars[currID].stop();
+    spotifyObj.activeWorkers -= 1;
+    if (spotifyObj.activeWorkers <= 0) finish(spotifyObj, dir);
     return;
   }
   spotifyObj.current[currID] = spotifyObj.songsArray.shift();
@@ -340,29 +523,35 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     song.link ? "green" : "red"
   );
 
+  if (!song.link) {
+    return markFailed(spotifyObj, song, dir, currID, "no YouTube video found");
+  }
+
   fs.writeFileSync(path.join(dir, "process.json"), JSON.stringify(spotifyObj));
 
   try {
     let audioStream;
     let audioBitrate = 128;
     let useYtDlp = false;
-    let tempFile = path.join(dir, `temp_${Date.now()}.webm`);
+    let tempFile = path.join(dir, `temp_${Date.now()}_${currID}.webm`);
 
-    // Check if yt-dlp is available and try it first (most reliable)
+    // yt-dlp first (most reliable); run it asynchronously so parallel downloads really run in parallel
     try {
-      execSync("which yt-dlp || where yt-dlp", { stdio: "ignore" });
-      log(`[DEBUG] Trying yt-dlp for download...`, "blue");
+      if (!ytDlpInfo.version) throw new Error("yt-dlp is not installed");
+      const ytArgs = [...ytDlpCommonArgs(), "-f", "bestaudio/best", "-o", tempFile, "--no-playlist", "--no-progress", song.link];
+      log(`[DEBUG] Running: ${ytDlpBin} ${ytArgs.join(" ").replace(/--cookies \S+/, "--cookies <file>")}`, "blue");
 
-      // Use yt-dlp to download audio
-      const ytDlpCmd = `yt-dlp -f "bestaudio" -o "${tempFile}" --no-playlist "${song.link}"`;
-      log(`[DEBUG] Running: ${ytDlpCmd}`, "blue");
-
-      try {
-        execSync(ytDlpCmd, { stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
-      } catch (e) {
-        log(`[DEBUG] yt-dlp stderr: ${String(e.stderr || "").slice(-800)}`, "red");
-        throw e;
-      }
+      await new Promise((resolve, reject) => {
+        execFile(ytDlpBin, ytArgs, { maxBuffer: 64 * 1024 * 1024, timeout: 10 * 60 * 1000 }, (err, stdout, stderr) => {
+          if (err) {
+            log(`[DEBUG] yt-dlp stderr: ${String(stderr || "").slice(-800)}`, "red");
+            if (isBotBlock(stderr)) botBlocked = true;
+            const lastErr = String(stderr || "").split("\n").filter((l) => l.startsWith("ERROR")).pop();
+            return reject(new Error(lastErr || err.message));
+          }
+          resolve();
+        });
+      });
 
       if (fs.existsSync(tempFile)) {
         log(`[DEBUG] yt-dlp download successful`, "green");
@@ -497,14 +686,12 @@ async function downloadAndSave(spotifyObj, dir, currID) {
       useYtDlp ? tempFile : null
     );
   } catch (err) {
-    log(`Download failed for "${song.fullTitle}": ${err.message}`, "red");
+    if (isBotBlock(err.message)) botBlocked = true;
     // Debug: show error stack if available
     if (err.stack) log(`[DEBUG] Error stack:\n${err.stack}`, "red");
     // Debug: show problematic YouTube link
     log(`[DEBUG] Problematic YouTube link: ${song.link}`, "red");
-    bars[currID].update(100);
-    spotifyObj.failed.push(song.fullTitle);
-    downloadAndSave(spotifyObj, dir, currID);
+    markFailed(spotifyObj, song, dir, currID, err.message);
   }
   /////////////////////////////////////////
 }
@@ -540,7 +727,9 @@ function DownloadAndEncode(
       Number(currTime[0]) * 60 * 60 +
       Number(currTime[1]) * 60 +
       Number(currTime[2]);
-    let perc = Math.floor((currTime / (song.ytDuration / 1000)) * 100);
+    const total = (song.ytDuration || song.duration || 0) / 1000;
+    if (!total) return;
+    let perc = Math.min(99, Math.floor((currTime / total) * 100));
     bars[currID].update(perc);
   });
 
@@ -557,7 +746,11 @@ function DownloadAndEncode(
       }
     }
 
-    await addCoverAndMetadata(spotifyObj, song, filepath);
+    try {
+      await addCoverAndMetadata(spotifyObj, song, filepath);
+    } catch (e) {
+      log(`Could not write tags/cover for "${song.fullTitle}": ${e.message}`, "yellow");
+    }
     if (lyricsCmd >= 0) {
       const lyrics = await getLyrics(song);
       if (lyrics) {
@@ -572,6 +765,7 @@ function DownloadAndEncode(
       }
     }
     spotifyObj.completed += 1;
+    spotifyObj.current[currID] = null;
     bars[
       currID
     ].options.format = `{bar} | Completed {value}%: ${song.id}. ${song.fullTitle}`;
@@ -587,14 +781,14 @@ function DownloadAndEncode(
         fs.unlinkSync(tempFile);
       } catch (e) {}
     }
-    bars[currID].update(100);
-    spotifyObj.failed.push(song.fullTitle);
-    downloadAndSave(spotifyObj, dir, currID);
+    if (isBotBlock(err.message)) botBlocked = true;
+    log(`[DEBUG] ffmpeg error: ${err.message}`, "red");
+    markFailed(spotifyObj, song, dir, currID, "encoding failed: " + String(err.message).split("\n")[0]);
   });
 }
 
 async function downloadPlaylistInfos(spotifyObj, dir) {
-  downloadImg(spotifyObj.imgUrl, dir + "/cover.jpg", () => {});
+  if (spotifyObj.imgUrl) downloadImg(spotifyObj.imgUrl, dir + "/cover.jpg");
   let playlistFile = fs.createWriteStream(dir + "/playlist.m3u8");
   let playlistString = "";
   spotifyObj.songsArray.forEach((song) => {
@@ -607,11 +801,12 @@ async function downloadPlaylistInfos(spotifyObj, dir) {
 }
 
 async function addCoverAndMetadata(spotifyObj, song, filepath) {
-  if (!fs.existsSync(path.join(imgDir, `${song.albumFile}`))) {
-    await downloadImg(song.albumPic, path.join(imgDir, `${song.albumFile}`));
+  const coverPath = path.join(imgDir, `${song.albumFile}`);
+  if (!fs.existsSync(coverPath) && song.albumPic) {
+    await downloadImg(song.albumPic, coverPath);
   }
 
-  const coverBuffer = fs.readFileSync(path.join(imgDir, `${song.albumFile}`));
+  const coverBuffer = fs.existsSync(coverPath) ? fs.readFileSync(coverPath) : null;
   const songBuffer = fs.readFileSync(filepath);
   const writer = new ID3Writer(songBuffer);
 
@@ -621,12 +816,14 @@ async function addCoverAndMetadata(spotifyObj, song, filepath) {
     .setFrame("TIT2", song.title)
     .setFrame("TYER", Number(song.date))
     .setFrame("TRCK", Number(song.trackNo))
-    .setFrame("TCON", song.genre)
-    .setFrame("APIC", {
+    .setFrame("TCON", song.genre.length ? song.genre : ["music"]);
+  if (coverBuffer && coverBuffer.length) {
+    writer.setFrame("APIC", {
       type: 3,
       data: coverBuffer,
       description: "Album picture",
     });
+  }
   writer.addTag();
 
   const taggedSongBuffer = Buffer.from(writer.arrayBuffer); // Buffer() replaced with Buffer.from()
@@ -636,11 +833,12 @@ async function addCoverAndMetadata(spotifyObj, song, filepath) {
 async function spotifyToArray(link) {
   let spotifyInfosByURL;
 
-  if (link.includes("album")) {
+  const kind = (link.match(/(?:open\.spotify\.com\/(?:intl-[a-zA-Z-]+\/)?|spotify:)(album|playlist|track)[\/:]/) || [])[1];
+  if (kind === "album") {
     spotifyInfosByURL = await spotifyApi.getAlbumByURL(link);
-  } else if (link.includes("playlist")) {
+  } else if (kind === "playlist") {
     spotifyInfosByURL = await spotifyApi.getPlaylistByURL(link);
-  } else if (link.includes("track")) {
+  } else if (kind === "track") {
     spotifyInfosByURL = await spotifyApi.getTrackByURL(link);
   }
 
@@ -666,8 +864,7 @@ async function spotifyToArray(link) {
 
   let spotifyObj = {
     name: spotifyInfosByURL.name,
-    imgUrl: (spotifyInfosByURL?.images || spotifyInfosByURL?.album?.images)[0]
-      .url,
+    imgUrl: (spotifyInfosByURL?.images || spotifyInfosByURL?.album?.images || [])[0]?.url,
     songsArray: [],
     current: [],
     failed: [],
@@ -709,6 +906,11 @@ async function spotifyToArray(link) {
   }
 
   spotifyInfosByURL.tracks.items.forEach((item, index) => {
+    // Playlists can contain removed/unavailable entries (track: null) and podcast episodes
+    if (!item || (item.track === null) || !(item.track?.artists || item.artists)) {
+      spotifyObj.failed.push(`Track ${index + 1}: unavailable on Spotify`);
+      return;
+    }
     let artists = [];
     (item.track?.artists || item.artists).forEach((art) => {
       artists.push(art.name);
@@ -726,8 +928,8 @@ async function spotifyToArray(link) {
       trackNo: (item.track || item)?.track_number,
       genre: [],
       album: (item.track?.album || spotifyInfosByURL).name,
-      albumPic: (item.track?.album || spotifyInfosByURL).images[0].url,
-      date: (item.track?.album || spotifyInfosByURL)?.release_date.slice(0, 4),
+      albumPic: (item.track?.album || spotifyInfosByURL)?.images?.[0]?.url,
+      date: ((item.track?.album || spotifyInfosByURL)?.release_date || "").slice(0, 4),
       spotifyId: (item.track || item)?.id,
       duration: (item.track || item)?.duration_ms,
       fullTitle: "",
@@ -749,10 +951,9 @@ async function spotifyToArray(link) {
       },
       (err, data) => {
         if (err) {
-          log(err, "red");
-          console.error(songInfos);
+          log(`[DEBUG] Last.fm tags failed for ${songInfos.fullTitle}: ${err.message || err}`, "yellow");
         } else {
-          if (data.tag.length === 0) songInfos.genre.push("music");
+          if (!data?.tag?.length) return songInfos.genre.push("music");
           data.tag.forEach((tag, index) => {
             if (index < 5) songInfos.genre.push(tag.name);
           });
@@ -821,9 +1022,10 @@ async function getYtLink(song) {
     try {
       const query = `${song.artist[0]} - ${song.title} official audio`;
       log(`[DEBUG] Scraper found nothing, trying yt-dlp search...`, "yellow");
+      if (!ytDlpInfo.version) throw new Error("yt-dlp is not installed");
       const out = execFileSync(
-        "yt-dlp",
-        ["--no-warnings", "--flat-playlist", "--print", "%(id)s\t%(duration)s", "ytsearch1:" + query],
+        ytDlpBin,
+        [...ytDlpCommonArgs(), "--no-warnings", "--flat-playlist", "--print", "%(id)s\t%(duration)s", "ytsearch1:" + query],
         { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60000 }
       ).trim().split("\n")[0];
       const [id, dur] = (out || "").split("\t");
@@ -840,19 +1042,16 @@ async function getYtLink(song) {
   return link;
 }
 
+// Download an image; never throws (a missing cover must not fail the song)
 async function downloadImg(uri, file) {
-  return new Promise(async function (resolve) {
-    const response = await axios({
-      method: "get",
-      url: uri,
-      responseType: "stream",
-    });
-    response.data.pipe(
-      fs.createWriteStream(file).on("close", () => {
-        resolve(file);
-      })
-    );
-  });
+  try {
+    const response = await axios({ method: "get", url: uri, responseType: "arraybuffer", timeout: 30000 });
+    fs.writeFileSync(file, Buffer.from(response.data));
+    return file;
+  } catch (err) {
+    log(`[DEBUG] Cover download failed (${uri}): ${err.message}`, "yellow");
+    return null;
+  }
 }
 
 async function getLyrics(song) {
@@ -940,21 +1139,14 @@ async function getLyrics(song) {
 }
 
 function resume(oldSpotifyObj, dir) {
+  // Songs that were in progress or failed last time are tried again first
   oldSpotifyObj.songsArray = [
-    ...oldSpotifyObj.current.reverse(),
+    ...(oldSpotifyObj.failedSongs || []),
+    ...(oldSpotifyObj.current || []).filter(Boolean).reverse(),
     ...oldSpotifyObj.songsArray,
   ];
+  oldSpotifyObj.failedSongs = [];
   oldSpotifyObj.current = [];
-  for (let i = 0; i < oldSpotifyObj.parNum; i++) {
-    bars[i] = multibar.create(
-      100,
-      0,
-      {},
-      {
-        stopOnComplete: false,
-      }
-    );
-    downloadAndSave(oldSpotifyObj, dir, i);
-  }
+  startWorkers(oldSpotifyObj, dir);
 }
 

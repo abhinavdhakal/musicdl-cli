@@ -9,15 +9,17 @@ It uses freely available music videos as the audio source and Spotify API for pl
 
 ## Requirements
 
-- **Node.js** v18+ (uses native fetch internally)
-- **yt-dlp** - Required for reliable YouTube downloads
+- **Node.js** v18+
+- **yt-dlp** (keep it up to date, YouTube changes often)
   ```bash
   # macOS (Homebrew)
   brew install yt-dlp
 
-  # Windows/Linux (pip)
-  pip install yt-dlp
+  # Windows/Linux (pip) - [default] also installs the YouTube challenge solver
+  pip install -U "yt-dlp[default]"
   ```
+- **A JavaScript runtime for yt-dlp**: [deno](https://deno.com) is recommended. Without deno, musicdl-cli tells yt-dlp to use the Node.js that runs it (yt-dlp 2025.11.12 or newer).
+- ffmpeg is bundled.
 
 ## Installation
 
@@ -57,6 +59,16 @@ Then edit the config file and update the spotify client and secret.
 
 You can also specify your download location in config file. 
 
+All config keys:
+
+| Key | Meaning |
+|---|---|
+| `Download_Directory` | Where music is saved (use `/` in paths) |
+| `spotify.clientID`, `spotify.clientSecret` | Spotify API credentials (required) |
+| `cookies` | Path to a YouTube `cookies.txt` (Netscape format), same as `--cookies` |
+| `cookies_from_browser` | Browser yt-dlp should read cookies from, same as `--cookies-from-browser` |
+| `yt_dlp_path` | Path to the yt-dlp executable, same as `--yt-dlp` |
+
 
 
 ## Usage/Examples
@@ -66,10 +78,18 @@ You can also specify your download location in config file.
 musicdl-cli [options] <song name or spotify URL>
 
 Options:
-  -h, --help     Show this help message
-  -c             Show config file location
-  -d <number>    Set number of parallel downloads (default: 2)
-  -l             Download lyrics (if available)
+  -h, --help                      Show this help message
+  -v, --version                   Show the version
+  -c, --config                    Show config file location
+  -d, --parallel <number>         Number of parallel downloads (default: 2)
+  -l, --lyrics                    Download lyrics (if available)
+  -o, --output <dir>              Download directory (overrides the config file)
+      --cookies <file>            YouTube cookies.txt (Netscape format) passed to yt-dlp
+      --cookies-from-browser <b>  Let yt-dlp read cookies from a browser (firefox, chrome, ...)
+      --yt-dlp <path>             Path to the yt-dlp executable
+      --resume / --no-resume      Resume an interrupted download, or start fresh, without asking
+  -y, --yes                       Never ask questions (same as --resume)
+```
 
 
 
@@ -111,15 +131,50 @@ musicdl-cli -l "https://open.spotify.com/album/34GQP3dILpyCN018y2k61L" -d 3
 ```
 The above command will download 3 tracks at a time.
 
+## YouTube says "Sign in to confirm you're not a bot"
+
+YouTube blocks many servers, VPNs and some home connections. Give yt-dlp the cookies of a logged-in YouTube account:
+
+```bash
+# read them straight from a browser on this machine
+musicdl-cli --cookies-from-browser firefox "lost frank ocean"
+
+# or export a cookies.txt (Netscape format, e.g. with the "Get cookies.txt LOCALLY" extension)
+musicdl-cli --cookies ~/youtube-cookies.txt "lost frank ocean"
+```
+
+Tips: use a spare account, export the cookies from a private/incognito window and close that window afterwards (YouTube rotates cookies of open sessions, which makes the exported copy stop working). If the error comes back, update yt-dlp first, then re-export the cookies.
+
+## Scripts, cron and services
+
+- When no terminal is attached, musicdl-cli never asks questions: an unfinished playlist download starts fresh unless you pass `--resume`.
+- Exit codes: `0` everything downloaded, `1` one or more tracks failed, `2` usage or config error.
+- Unfinished or partly failed album/playlist downloads keep a `process.json` in their folder; `--resume` retries the failed and remaining tracks.
+
 ## Debugging
 
 Debug logs are automatically saved to:
-- **macOS/Linux**: `~/.config/musicdl-cli/musicdl-cli.log`
-- **Windows**: `%APPDATA%/musicdl-cli/musicdl-cli.log`
+- **macOS/Linux**: `~/.config/musicdl-cli/musicdl-cli.log` (or `$XDG_CONFIG_HOME/musicdl-cli/`)
+- **Windows**: next to the config file (`musicdl-cli -c` shows where)
 
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.4.0
+- **New**: `--cookies <file>` and `--cookies-from-browser <browser>` (also config keys `cookies` / `cookies_from_browser`) to get past YouTube's "Sign in to confirm you're not a bot" block
+- **New**: `-o/--output <dir>`, `--yt-dlp <path>` (config `yt_dlp_path`), `-v/--version`, long forms `--lyrics`, `--parallel`, `--config`
+- **New**: `--resume`, `--no-resume` and `-y/--yes` for non-interactive use; resuming also retries tracks that failed last time
+- **New**: Clear summary at the end listing failed tracks, with a hint when YouTube blocked the download; warning when yt-dlp is old or missing
+- **New**: Exit codes (`0` ok, `1` tracks failed, `2` usage/config error); unknown options are rejected
+- **Fixed**: Parallel downloads (`-d`) ran one at a time because yt-dlp was started synchronously
+- **Fixed**: Song names given as several words (`musicdl-cli lost frank ocean`) were joined with commas
+- **Fixed**: Spotify links with a language prefix (`/intl-de/`), `?si=` parameters and `spotify:track:` URIs
+- **Fixed**: Crashes on playlists with removed/unavailable tracks, albums without images, and failed cover downloads
+- **Fixed**: `process.json` left behind after single-track downloads
+- **Fixed**: yt-dlp uses Node.js as its JavaScript runtime when deno is not installed
+- **Fixed**: Missing `qs` dependency; quieter output (no youtubei.js/ytdl-core warning spam)
+- **Improved**: Clearer Spotify errors (bad credentials, editorial playlists that the Spotify API does not expose)
 
 ### v3.3.1
 - **Fixed**: YouTube search returning no link (scraper breaks when YouTube changes) - falls back to `yt-dlp` search

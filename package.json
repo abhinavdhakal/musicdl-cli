@@ -1,10 +1,10 @@
 {
   "name": "musicdl-cli",
-  "version": "3.3.1",
-  "description": "A simple cli tool to download your favourite music/album/playlist from Spotify.",
-  "main": "index.js",
+  "version": "3.4.0",
+  "description": "Download songs, albums and playlists from Spotify links or song names as tagged MP3s (uses yt-dlp).",
+  "main": "bin/index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --check bin/index.js && node --check bin/spotify.js && node bin/index.js --version",
     "start": "node bin/index.js"
   },
   "publishConfig": {
@@ -26,6 +26,7 @@
     "inquirer": "^8.2.6",
     "last-fm": "^5.3.0",
     "play-dl": "^1.9.7",
+    "qs": "^6.14.0",
     "spotify-web-api-node": "^5.0.2",
     "youtubei.js": "^16.0.1"
   },
@@ -36,9 +37,28 @@
     "type": "git",
     "url": "git+https://github.com/AbhinavDhakal/musicdl-cli.git"
   },
-  "keywords": [],
+  "keywords": [
+    "spotify",
+    "music",
+    "downloader",
+    "mp3",
+    "yt-dlp",
+    "playlist",
+    "album",
+    "cli",
+    "lyrics"
+  ],
   "bugs": {
     "url": "https://github.com/AbhinavDhakal/musicdl-cli/issues"
   },
-  "homepage": "https://github.com/AbhinavDhakal/musicdl-cli#readme"
+  "homepage": "https://github.com/AbhinavDhakal/musicdl-cli#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin/",
+    "images/",
+    "README.md",
+    "LICENSE.txt"
+  ]
 }
