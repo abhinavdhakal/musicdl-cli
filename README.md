@@ -141,6 +141,14 @@ musicdl-cli --layout artist-album --skip-existing -o ~/Music "https://open.spoti
 
 Songs are saved as `<Album Artist>/<Album>/<Artist> - <Title>.mp3` with a `cover.jpg` per album and an album-artist tag, so the same song requested twice (from an album, a playlist or by name) lands in one place. `--skip-existing` skips songs that are already there. A list's own files (resume state, `playlist.m3u8`) go to a hidden `.musicdl/` folder that music servers ignore.
 
+### Keep the original format (fastest)
+
+With `--keep-format`, files from Soulseek are written as they are: FLAC stays FLAC, M4A/OGG/Opus keep their codec, and other lossless formats (WAV, AIFF, ...) become FLAC. Tags are written with a stream copy, so a song is in the library seconds after the download instead of waiting for an MP3 encode. Use it when you want to start listening right away and convert later (or never). `--skip-existing` recognizes a song in any of these formats. Without Soulseek (YouTube downloads) the output is MP3 as before.
+
+```bash
+musicdl-cli --source soulseek,youtube --keep-format --layout artist-album -o ~/Music "golden hour jvke"
+```
+
 ## YouTube says "Sign in to confirm you're not a bot"
 
 YouTube blocks many servers, VPNs and some home connections. Give yt-dlp the cookies of a logged-in YouTube account:
@@ -192,6 +200,12 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.7.0
+- **New**: `--keep-format` keeps Soulseek files in their own format (FLAC, M4A, OGG, Opus; other lossless becomes FLAC) with tags written by stream copy: no re-encode, much faster
+- **Improved**: `--skip-existing` finds a song in any of those formats, not only MP3
+- **Fixed**: a Soulseek file that could not be used is deleted instead of left in slskd's download folder
+- **Fixed**: lyrics (`.lrc`) next to non-MP3 files get the right name
 
 ### v3.6.0
 - **New**: Soulseek source through slskd: `--source soulseek,youtube`, `--slskd-url`, `--slskd-api-key` (or `MUSICDL_SLSKD_API_KEY`), `--slskd-downloads` (config `sources`, `slskd.*`). Prefers lossless/320k files of the right length; YouTube stays the fallback

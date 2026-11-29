@@ -2,7 +2,7 @@
 "use strict";
 
 const { Readable } = require("stream");
-const { execFile, execFileSync } = require("child_process");
+const { execFile, execFileSync, spawn } = require("child_process");
 const Scraper = require("@yimura/scraper").default;
 const ID3Writer = require("browser-id3-writer");
 const cliProgress = require("cli-progress");
@@ -100,6 +100,7 @@ function parseArgs(argv) {
       i++;
     } else if (a === "--json") opts.json = true;
     else if (a === "--skip-existing") opts.skipExisting = true;
+    else if (a === "--keep-format") opts.keepFormat = true;
     else if (a === "--resume") opts.resume = true;
     else if (a === "--no-resume") opts.resume = false;
     else if (a === "-y" || a === "--yes") opts.yes = true;
@@ -145,7 +146,9 @@ Options:
                                   list (default): one folder per album/playlist ("tracks" for songs)
                                   artist-album: <Album Artist>/<Album>/<Artist> - <Title>.mp3, a
                                   library layout for music servers (Navidrome, Jellyfin, Plex)
-      --skip-existing             Don't download songs whose file already exists
+      --skip-existing             Don't download songs whose file already exists (any audio format)
+      --keep-format               Keep Soulseek files in their own format (FLAC stays FLAC, tags written
+                                  without re-encoding): much faster; convert later if you want mp3
       --json                      Print a JSON summary (files, failures) on stdout, messages on stderr
       --log-file <path>           Write the debug log here instead of next to the config file
       --source <list>             Where to get the audio, in order: youtube (default) and/or soulseek,
@@ -585,12 +588,31 @@ function safeName(s) {
 }
 
 // Where a song's mp3 ends up
-function songPath(spotifyObj, song, dir) {
+function songPath(spotifyObj, song, dir, ext = "mp3") {
   if (opts.layout === "artist-album") {
-    return path.join(downloadDir, safeName(song.albumArtist || song.artist[0]), safeName(song.album), `${song.fullTitle}.mp3`);
+    return path.join(downloadDir, safeName(song.albumArtist || song.artist[0]), safeName(song.album), `${song.fullTitle}.${ext}`);
   }
-  if (spotifyObj.type == "track") return path.join(dir, `${song.fullTitle}.mp3`);
-  return path.join(dir, `${song.id}. ${song.fullTitle}.mp3`);
+  if (spotifyObj.type == "track") return path.join(dir, `${song.fullTitle}.${ext}`);
+  return path.join(dir, `${song.id}. ${song.fullTitle}.${ext}`);
+}
+
+// Audio formats a finished song may have (mp3 normally; others with --keep-format)
+const AUDIO_EXTS = ["mp3", "flac", "m4a", "ogg", "opus"];
+
+function existingSongPath(spotifyObj, song, dir) {
+  for (const ext of AUDIO_EXTS) {
+    const p = songPath(spotifyObj, song, dir, ext);
+    if (fs.existsSync(p) && fs.statSync(p).size > 0) return p;
+  }
+  return null;
+}
+
+// --keep-format: container + codec handling per Soulseek file type
+function keepFormatTarget(ext) {
+  if (["flac", "m4a", "ogg", "opus"].includes(ext)) return { ext, copy: true };
+  if (ext === "aac") return { ext: "m4a", copy: true };
+  if (["wav", "aiff", "aif", "alac", "ape", "wv"].includes(ext)) return { ext: "flac", copy: false };
+  return null; // mp3 and anything else: the normal mp3 path
 }
 
 function recordFile(spotifyObj, song, filepath, existing) {
@@ -643,8 +665,8 @@ async function downloadAndSave(spotifyObj, dir, currID) {
   ].options.format = `{bar} | Starting: ${song.id}. ${song.fullTitle}`;
 
   if (opts.skipExisting) {
-    const existing = songPath(spotifyObj, song, dir);
-    if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
+    const existing = existingSongPath(spotifyObj, song, dir);
+    if (existing) {
       log(`Already downloaded: ${song.fullTitle}`, "green");
       recordFile(spotifyObj, song, existing, true);
       spotifyObj.completed += 1;
@@ -873,11 +895,19 @@ async function downloadFromSoulseek(spotifyObj, song, dir, currID) {
   for (const c of candidates.slice(0, 4)) {
     log(`[DEBUG] Soulseek try: ${c.username} ${c.filename} (${c.reasons.join(", ")}, score ${c.score})`, "blue");
     bars[currID].options.format = `{bar} | Soulseek (${c.ext}): ${song.id}. ${song.fullTitle}`;
+    let local = null;
     try {
-      const local = await slsk.download(c);
+      local = await slsk.download(c);
       log(`[DEBUG] Soulseek download done: ${local}`, "green");
       song.source = "soulseek";
       song.sourceFormat = c.ext;
+      const keep = opts.keepFormat ? keepFormatTarget(c.ext) : null;
+      if (keep) {
+        const filepath = songPath(spotifyObj, song, dir, keep.ext);
+        fs.mkdirSync(path.dirname(filepath), { recursive: true });
+        KeepFormat(local, spotifyObj, song, filepath, keep, dir, currID);
+        return true;
+      }
       const filepath = songPath(spotifyObj, song, dir);
       fs.mkdirSync(path.dirname(filepath), { recursive: true });
       // mp3 is copied as is (no second lossy encode); everything else becomes a 320k mp3
@@ -886,6 +916,12 @@ async function downloadFromSoulseek(spotifyObj, song, dir, currID) {
     } catch (e) {
       song.soulseekError = "Soulseek: " + e.message;
       log(`[DEBUG] Soulseek try failed: ${e.message}`, "yellow");
+      if (local) {
+        try {
+          fs.unlinkSync(local);
+          fs.rmdirSync(path.dirname(local));
+        } catch (e2) {}
+      }
     }
   }
   return false;
@@ -931,7 +967,59 @@ function DownloadAndEncode(
 
   enc.saveToFile(filepath);
 
-  enc.on("end", async function () {
+  enc.on("end", () => finishSong(spotifyObj, song, filepath, dir, currID, tempFile, true));
+
+  enc.on("error", function (err) {
+    // Clean up temp file if it exists
+    if (tempFile && fs.existsSync(tempFile)) {
+      try {
+        fs.unlinkSync(tempFile);
+      } catch (e) {}
+    }
+    if (isBotBlock(err.message)) botBlocked = true;
+    log(`[DEBUG] ffmpeg error: ${err.message}`, "red");
+    markFailed(spotifyObj, song, dir, currID, "encoding failed: " + String(err.message).split("\n")[0]);
+  });
+}
+
+// --keep-format: write the Soulseek file into the library without re-encoding (stream copy + tags)
+function KeepFormat(local, spotifyObj, song, filepath, keep, dir, currID) {
+  const tmp = filepath + ".part";
+  const meta = {
+    title: song.title,
+    artist: song.artist.join(", "),
+    album_artist: song.albumArtist || song.artist[0],
+    album: song.album,
+    date: String(song.date || ""),
+    track: String(song.trackNo || ""),
+    genre: (song.genre && song.genre.length ? song.genre : ["music"]).join(", "),
+  };
+  const args = ["-y", "-v", "error", "-i", local, "-map", "0:a:0", "-map_metadata", "-1"];
+  args.push("-c:a", keep.copy ? "copy" : "flac");
+  for (const [k, v] of Object.entries(meta)) if (v) args.push("-metadata", `${k}=${v}`);
+  const fmt = { flac: "flac", m4a: "ipod", ogg: "ogg", opus: "opus" }[keep.ext];
+  args.push("-f", fmt, tmp);
+  bars[currID].options.format = `{bar} | Saving (${keep.ext}): ${song.id}. ${song.fullTitle}`;
+  const p = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+  let err = "";
+  p.stderr.on("data", (d) => (err += d));
+  p.on("close", (code) => {
+    if (code === 0 && fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {
+      fs.renameSync(tmp, filepath);
+      log(`[DEBUG] Kept ${keep.ext} (no re-encode): ${filepath}`, "green");
+      finishSong(spotifyObj, song, filepath, dir, currID, local, false);
+    } else {
+      try { fs.unlinkSync(tmp); } catch (e) {}
+      log(`[DEBUG] keep-format failed (${code}): ${err.trim().split("\n")[0]}; falling back to mp3`, "yellow");
+      const mp3 = songPath(spotifyObj, song, dir);
+      DownloadAndEncode(fs.createReadStream(local), spotifyObj, song, mp3, 320, dir, currID, local, false);
+    }
+  });
+}
+
+// After the audio file is in place: temp cleanup, tags (mp3), lyrics, folder cover, bookkeeping
+async function finishSong(spotifyObj, song, filepath, dir, currID, tempFile, isMp3) {
+  {
     // Clean up temp file if it exists
     if (tempFile && fs.existsSync(tempFile)) {
       try {
@@ -948,14 +1036,14 @@ function DownloadAndEncode(
     }
 
     try {
-      await addCoverAndMetadata(spotifyObj, song, filepath);
+      if (isMp3) await addCoverAndMetadata(spotifyObj, song, filepath);
     } catch (e) {
       log(`Could not write tags/cover for "${song.fullTitle}": ${e.message}`, "yellow");
     }
     if (lyricsCmd >= 0) {
       const lyrics = await getLyrics(song);
       if (lyrics) {
-        fs.writeFileSync(filepath.slice(0, -3).concat("lrc"), lyrics);
+        fs.writeFileSync(filepath.replace(/\.[^.\/]+$/, ".lrc"), lyrics);
         log(`Lyrics saved for: ${song.fullTitle}`, "green");
       } else {
         let message =
@@ -978,19 +1066,7 @@ function DownloadAndEncode(
 
     bars[currID].update(100);
     downloadAndSave(spotifyObj, dir, currID);
-  });
-
-  enc.on("error", function (err) {
-    // Clean up temp file if it exists
-    if (tempFile && fs.existsSync(tempFile)) {
-      try {
-        fs.unlinkSync(tempFile);
-      } catch (e) {}
-    }
-    if (isBotBlock(err.message)) botBlocked = true;
-    log(`[DEBUG] ffmpeg error: ${err.message}`, "red");
-    markFailed(spotifyObj, song, dir, currID, "encoding failed: " + String(err.message).split("\n")[0]);
-  });
+  }
 }
 
 async function downloadPlaylistInfos(spotifyObj, dir) {
