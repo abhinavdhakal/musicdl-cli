@@ -131,6 +131,16 @@ musicdl-cli -l "https://open.spotify.com/album/34GQP3dILpyCN018y2k61L" -d 3
 ```
 The above command will download 3 tracks at a time.
 
+## Music library layout (Navidrome, Jellyfin, Plex)
+
+By default every album/playlist gets its own folder (`tracks/` for single songs). For a music server, use the library layout instead:
+
+```bash
+musicdl-cli --layout artist-album --skip-existing -o ~/Music "https://open.spotify.com/album/..."
+```
+
+Songs are saved as `<Album Artist>/<Album>/<Artist> - <Title>.mp3` with a `cover.jpg` per album and an album-artist tag, so the same song requested twice (from an album, a playlist or by name) lands in one place. `--skip-existing` skips songs that are already there. A list's own files (resume state, `playlist.m3u8`) go to a hidden `.musicdl/` folder that music servers ignore.
+
 ## YouTube says "Sign in to confirm you're not a bot"
 
 YouTube blocks many servers, VPNs and some home connections. Give yt-dlp the cookies of a logged-in YouTube account:
@@ -150,6 +160,9 @@ Tips: use a spare account, export the cookies from a private/incognito window an
 - When no terminal is attached, musicdl-cli never asks questions: an unfinished playlist download starts fresh unless you pass `--resume`.
 - Exit codes: `0` everything downloaded, `1` one or more tracks failed, `2` usage or config error.
 - Unfinished or partly failed album/playlist downloads keep a `process.json` in their folder; `--resume` retries the failed and remaining tracks.
+- `--json` prints one JSON line on stdout when the run ends (everything else goes to stderr): `name`, `type`, `total`, `completed`, `failed`, `botBlocked` and `files` (path, title, artist, album, spotifyId, existing) for each saved song.
+- `--log-file <path>` keeps the debug log of each run separate (handy when several runs happen at once).
+- `--` ends the options: `musicdl-cli -- "-ish song title"`.
 
 ## Debugging
 
@@ -160,6 +173,13 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.5.0
+- **New**: `--layout artist-album` saves songs as `<Album Artist>/<Album>/<Artist> - <Title>.mp3` (+ `cover.jpg`) for music servers
+- **New**: `--skip-existing` skips songs whose file is already there
+- **New**: `--json` machine-readable summary on stdout (saved files, failures) for scripts
+- **New**: `--log-file <path>`, and `--` to end the options
+- **New**: Album-artist tag (TPE2) on every song
 
 ### v3.4.0
 - **New**: `--cookies <file>` and `--cookies-from-browser <browser>` (also config keys `cookies` / `cookies_from_browser`) to get past YouTube's "Sign in to confirm you're not a bot" block

@@ -1,6 +1,6 @@
 {
   "name": "musicdl-cli",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "Download songs, albums and playlists from Spotify links or song names as tagged MP3s (uses yt-dlp).",
   "main": "bin/index.js",
   "scripts": {

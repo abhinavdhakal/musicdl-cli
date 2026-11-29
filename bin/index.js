@@ -49,6 +49,10 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--") {
+      opts.query.push(...argv.slice(i + 1)); // everything after -- is the query
+      break;
+    }
     if (a === "-h" || a === "--help") opts.help = true;
     else if (a === "-v" || a === "--version") opts.version = true;
     else if (a === "-c" || a === "--config") opts.showConfig = true;
@@ -72,7 +76,19 @@ function parseArgs(argv) {
     } else if (a === "--yt-dlp") {
       opts.ytDlp = needValue(i, a);
       i++;
-    } else if (a === "--resume") opts.resume = true;
+    } else if (a === "--layout") {
+      opts.layout = needValue(i, a);
+      i++;
+      if (!["list", "artist-album"].includes(opts.layout)) {
+        console.error("--layout must be list or artist-album");
+        process.exit(EXIT_USAGE);
+      }
+    } else if (a === "--log-file") {
+      opts.logFile = needValue(i, a);
+      i++;
+    } else if (a === "--json") opts.json = true;
+    else if (a === "--skip-existing") opts.skipExisting = true;
+    else if (a === "--resume") opts.resume = true;
     else if (a === "--no-resume") opts.resume = false;
     else if (a === "-y" || a === "--yes") opts.yes = true;
     else if (a.startsWith("-") && a.length > 1 && !/^-\d/.test(a)) {
@@ -84,6 +100,11 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+opts.layout = opts.layout || "list";
+
+// --json: stdout carries only the final JSON summary; every message goes to stderr
+const stdoutWrite = process.stdout.write.bind(process.stdout);
+if (opts.json) console.log = (...a) => process.stderr.write(a.join(" ") + "\n");
 
 if (opts.version) {
   console.log(pkg.version);
@@ -108,12 +129,20 @@ Options:
       --yt-dlp <path>             Path to the yt-dlp executable
       --resume / --no-resume      Resume an interrupted download, or start fresh, without asking
   -y, --yes                       Never ask questions (same as --resume)
+      --layout <list|artist-album>
+                                  list (default): one folder per album/playlist ("tracks" for songs)
+                                  artist-album: <Album Artist>/<Album>/<Artist> - <Title>.mp3, a
+                                  library layout for music servers (Navidrome, Jellyfin, Plex)
+      --skip-existing             Don't download songs whose file already exists
+      --json                      Print a JSON summary (files, failures) on stdout, messages on stderr
+      --log-file <path>           Write the debug log here instead of next to the config file
 
 Examples:
   musicdl-cli "never gonna give you up"
   musicdl-cli -d 3 "https://open.spotify.com/playlist/..."
   musicdl-cli -l "shape of you"
   musicdl-cli --cookies ~/cookies.txt "take five dave brubeck"
+  musicdl-cli --layout artist-album --skip-existing -o ~/Music "https://open.spotify.com/album/..."
 
 Requirements:
   - yt-dlp (recent): 'pip install -U "yt-dlp[default]"' or 'brew install yt-dlp'
@@ -307,7 +336,8 @@ if (process.env.XDG_CONFIG_HOME) {
   logDir = path.join(os.homedir(), "." + appPrefix);
 }
 if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-const logFilePath = path.join(logDir, "musicdl-cli.log");
+const logFilePath = opts.logFile ? path.resolve(expandHome(opts.logFile)) : path.join(logDir, "musicdl-cli.log");
+fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
 // Clear log file at start of each run
 fs.writeFileSync(logFilePath, "");
 function logToFile(msg) {
@@ -393,6 +423,19 @@ function finish(spotifyObj, dir) {
     );
   }
   if (spotifyObj.failed.length) log("Debug log: " + logFilePath, "yellow");
+  if (opts.json) {
+    stdoutWrite(
+      JSON.stringify({
+        name: spotifyObj.name,
+        type: spotifyObj.type,
+        total: spotifyObj.total,
+        completed: spotifyObj.completed,
+        failed: spotifyObj.failed,
+        botBlocked,
+        files: spotifyObj.files || [],
+      }) + "\n"
+    );
+  }
   // Last.fm/axios keep-alive sockets can hold the process open: exit explicitly
   setTimeout(() => process.exit(spotifyObj.failed.length ? EXIT_FAILED : 0), 100);
 }
@@ -411,7 +454,12 @@ function startDownload(link) {
     playlistName = playlistName.replace(/\//g, "_").replace(/\\/g, "_"); // replaceAll replaced with regex
     /////////
     //
-    let dir = path.join(downloadDir, playlistName);
+    // artist-album: songs go into the library tree; the list's own files (state, m3u8, temp files)
+    // stay in a hidden folder that music servers ignore
+    let dir =
+      opts.layout === "artist-album"
+        ? path.join(downloadDir, ".musicdl", playlistName)
+        : path.join(downloadDir, playlistName);
 
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -473,6 +521,35 @@ function startDownload(link) {
   });
 }
 
+// Safe single path component (no separators, no reserved characters, no leading/trailing dots)
+function safeName(s) {
+  const n = String(s || "")
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_")
+    .replace(/^[\s.]+|[\s.]+$/g, "")
+    .slice(0, 120);
+  return n || "Unknown";
+}
+
+// Where a song's mp3 ends up
+function songPath(spotifyObj, song, dir) {
+  if (opts.layout === "artist-album") {
+    return path.join(downloadDir, safeName(song.albumArtist || song.artist[0]), safeName(song.album), `${song.fullTitle}.mp3`);
+  }
+  if (spotifyObj.type == "track") return path.join(dir, `${song.fullTitle}.mp3`);
+  return path.join(dir, `${song.id}. ${song.fullTitle}.mp3`);
+}
+
+function recordFile(spotifyObj, song, filepath, existing) {
+  (spotifyObj.files = spotifyObj.files || []).push({
+    path: filepath,
+    title: song.title,
+    artist: song.artist.join(", "),
+    album: song.album,
+    spotifyId: song.spotifyId,
+    existing: !!existing,
+  });
+}
+
 function startWorkers(spotifyObj, dir) {
   const workers = Math.max(1, Math.min(spotifyObj.parNum || 2, spotifyObj.songsArray.length || 1));
   spotifyObj.activeWorkers = workers;
@@ -508,6 +585,18 @@ async function downloadAndSave(spotifyObj, dir, currID) {
   bars[
     currID
   ].options.format = `{bar} | Starting: ${song.id}. ${song.fullTitle}`;
+
+  if (opts.skipExisting) {
+    const existing = songPath(spotifyObj, song, dir);
+    if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
+      log(`Already downloaded: ${song.fullTitle}`, "green");
+      recordFile(spotifyObj, song, existing, true);
+      spotifyObj.completed += 1;
+      spotifyObj.current[currID] = null;
+      bars[currID].update(100);
+      return downloadAndSave(spotifyObj, dir, currID);
+    }
+  }
 
   // Debug: show the YouTube search query
   log(
@@ -668,12 +757,8 @@ async function downloadAndSave(spotifyObj, dir, currID) {
       }
     }
 
-    let filepath;
-    if (spotifyObj.type == "track") {
-      filepath = path.join(dir, `${song.fullTitle}.mp3`);
-    } else {
-      filepath = path.join(dir, `${song.id}. ${song.fullTitle}.mp3`);
-    }
+    let filepath = songPath(spotifyObj, song, dir);
+    fs.mkdirSync(path.dirname(filepath), { recursive: true });
 
     DownloadAndEncode(
       audioStream,
@@ -764,6 +849,11 @@ function DownloadAndEncode(
         log(message, "yellow");
       }
     }
+    if (opts.layout === "artist-album" && song.albumPic) {
+      const albumCover = path.join(path.dirname(filepath), "cover.jpg");
+      if (!fs.existsSync(albumCover)) await downloadImg(song.albumPic, albumCover);
+    }
+    recordFile(spotifyObj, song, filepath, false);
     spotifyObj.completed += 1;
     spotifyObj.current[currID] = null;
     bars[
@@ -792,7 +882,7 @@ async function downloadPlaylistInfos(spotifyObj, dir) {
   let playlistFile = fs.createWriteStream(dir + "/playlist.m3u8");
   let playlistString = "";
   spotifyObj.songsArray.forEach((song) => {
-    playlistString = playlistString + `${song.id}. ${song.fullTitle}.mp3\n`;
+    playlistString = playlistString + path.relative(dir, songPath(spotifyObj, song, dir)) + "\n";
   });
 
   playlistFile.write(playlistString, (err) => {
@@ -812,6 +902,7 @@ async function addCoverAndMetadata(spotifyObj, song, filepath) {
 
   writer
     .setFrame("TPE1", song.artist)
+    .setFrame("TPE2", song.albumArtist || song.artist[0])
     .setFrame("TALB", song.album)
     .setFrame("TIT2", song.title)
     .setFrame("TYER", Number(song.date))
@@ -928,6 +1019,7 @@ async function spotifyToArray(link) {
       trackNo: (item.track || item)?.track_number,
       genre: [],
       album: (item.track?.album || spotifyInfosByURL).name,
+      albumArtist: ((item.track?.album || spotifyInfosByURL)?.artists || [])[0]?.name || artists[0],
       albumPic: (item.track?.album || spotifyInfosByURL)?.images?.[0]?.url,
       date: ((item.track?.album || spotifyInfosByURL)?.release_date || "").slice(0, 4),
       spotifyId: (item.track || item)?.id,
