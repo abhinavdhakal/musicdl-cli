@@ -155,12 +155,31 @@ musicdl-cli --cookies ~/youtube-cookies.txt "lost frank ocean"
 
 Tips: use a spare account, export the cookies from a private/incognito window and close that window afterwards (YouTube rotates cookies of open sessions, which makes the exported copy stop working). If the error comes back, update yt-dlp first, then re-export the cookies.
 
+## Soulseek (lossless files, no YouTube block)
+
+musicdl-cli can fetch the audio from the [Soulseek](https://www.slsknet.org/) network through a running [slskd](https://github.com/slskd/slskd) instance, and use YouTube only as a fallback. Spotify still provides the names, tags and cover art.
+
+```bash
+export MUSICDL_SLSKD_API_KEY=...        # an API key from slskd's config (keeps it out of 'ps')
+musicdl-cli --source soulseek,youtube \
+  --slskd-url http://127.0.0.1:5030 --slskd-downloads /path/to/slskd/downloads \
+  "take five dave brubeck"
+```
+
+Or in the config file: `"sources": "soulseek,youtube"`, `"slskd": { "url": "...", "api_key": "...", "downloads_dir": "..." }`.
+
+- Picks the best file: lossless (FLAC, ...) first, then 320k MP3; the length must be within a few seconds of the Spotify track; title and artist must be in the file or folder name; live/remix/cover/instrumental versions are skipped unless the Spotify title is one; free upload slots and fast users win.
+- Tries up to 4 files per song; a peer that doesn't start sending within 45 s is skipped.
+- MP3s are kept as they are (no second lossy encode); lossless files become 320k MP3s with the usual tags, cover and layout. slskd's own copy is removed afterwards.
+- `--source youtube,soulseek` uses YouTube first and Soulseek only when YouTube fails; `--source soulseek` never touches YouTube.
+- Soulseek is peer-to-peer: other users see your IP address. Run slskd behind a VPN if that matters to you, and share something back (most users expect it).
+
 ## Scripts, cron and services
 
 - When no terminal is attached, musicdl-cli never asks questions: an unfinished playlist download starts fresh unless you pass `--resume`.
 - Exit codes: `0` everything downloaded, `1` one or more tracks failed, `2` usage or config error.
 - Unfinished or partly failed album/playlist downloads keep a `process.json` in their folder; `--resume` retries the failed and remaining tracks.
-- `--json` prints one JSON line on stdout when the run ends (everything else goes to stderr): `name`, `type`, `total`, `completed`, `failed`, `botBlocked` and `files` (path, title, artist, album, spotifyId, existing) for each saved song.
+- `--json` prints one JSON line on stdout when the run ends (everything else goes to stderr): `name`, `type`, `total`, `completed`, `failed`, `botBlocked` and `files` (path, title, artist, album, spotifyId, source, format, existing) for each saved song.
 - `--log-file <path>` keeps the debug log of each run separate (handy when several runs happen at once).
 - `--` ends the options: `musicdl-cli -- "-ish song title"`.
 
@@ -173,6 +192,12 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.6.0
+- **New**: Soulseek source through slskd: `--source soulseek,youtube`, `--slskd-url`, `--slskd-api-key` (or `MUSICDL_SLSKD_API_KEY`), `--slskd-downloads` (config `sources`, `slskd.*`). Prefers lossless/320k files of the right length; YouTube stays the fallback
+- **New**: `source` and `format` of each file in the `--json` summary
+- **Improved**: MP3s from Soulseek are copied without re-encoding; embedded cover streams and old tags of the source are dropped before tagging
+- **New**: Offline tests for the Soulseek file selection (`npm test`)
 
 ### v3.5.0
 - **New**: `--layout artist-album` saves songs as `<Album Artist>/<Album>/<Artist> - <Title>.mp3` (+ `cover.jpg`) for music servers

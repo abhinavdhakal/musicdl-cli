@@ -1,10 +1,10 @@
 {
   "name": "musicdl-cli",
-  "version": "3.5.0",
-  "description": "Download songs, albums and playlists from Spotify links or song names as tagged MP3s (uses yt-dlp).",
+  "version": "3.6.0",
+  "description": "Download songs, albums and playlists from Spotify links or song names as tagged MP3s (via yt-dlp or Soulseek/slskd).",
   "main": "bin/index.js",
   "scripts": {
-    "test": "node --check bin/index.js && node --check bin/spotify.js && node bin/index.js --version",
+    "test": "node --check bin/index.js && node --check bin/spotify.js && node --check bin/soulseek.js && node --test test/ && node bin/index.js --version",
     "start": "node bin/index.js"
   },
   "publishConfig": {
@@ -46,7 +46,10 @@
     "playlist",
     "album",
     "cli",
-    "lyrics"
+    "lyrics",
+    "soulseek",
+    "slskd",
+    "flac"
   ],
   "bugs": {
     "url": "https://github.com/AbhinavDhakal/musicdl-cli/issues"

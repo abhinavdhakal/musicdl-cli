@@ -83,6 +83,18 @@ function parseArgs(argv) {
         console.error("--layout must be list or artist-album");
         process.exit(EXIT_USAGE);
       }
+    } else if (a === "--source" || a === "--sources") {
+      opts.sources = needValue(i, a);
+      i++;
+    } else if (a === "--slskd-url") {
+      opts.slskdUrl = needValue(i, a);
+      i++;
+    } else if (a === "--slskd-api-key") {
+      opts.slskdApiKey = needValue(i, a);
+      i++;
+    } else if (a === "--slskd-downloads") {
+      opts.slskdDownloads = needValue(i, a);
+      i++;
     } else if (a === "--log-file") {
       opts.logFile = needValue(i, a);
       i++;
@@ -136,6 +148,11 @@ Options:
       --skip-existing             Don't download songs whose file already exists
       --json                      Print a JSON summary (files, failures) on stdout, messages on stderr
       --log-file <path>           Write the debug log here instead of next to the config file
+      --source <list>             Where to get the audio, in order: youtube (default) and/or soulseek,
+                                  e.g. --source soulseek,youtube (Soulseek first, YouTube as fallback)
+      --slskd-url <url>           slskd (Soulseek client) web/API address, e.g. http://127.0.0.1:5030
+      --slskd-api-key <key>       slskd API key (or env MUSICDL_SLSKD_API_KEY, keeps it out of 'ps')
+      --slskd-downloads <dir>     slskd's downloads directory as seen from this machine
 
 Examples:
   musicdl-cli "never gonna give you up"
@@ -150,12 +167,14 @@ Requirements:
   - ffmpeg: bundled with the package
 
 If YouTube says "Sign in to confirm you're not a bot", pass cookies with
---cookies or --cookies-from-browser (or set "cookies" in the config file).
+--cookies or --cookies-from-browser (or set "cookies" in the config file),
+or use Soulseek through slskd (--source soulseek,youtube; see README).
 
 Configuration:
   Config file is stored at: ${configPath()}
   Keys: Download_Directory, spotify.clientID, spotify.clientSecret,
-        cookies, cookies_from_browser, yt_dlp_path
+        cookies, cookies_from_browser, yt_dlp_path, sources,
+        slskd.url, slskd.api_key, slskd.downloads_dir
 
 Debug logs are stored next to the config file (musicdl-cli.log).
 Exit codes: 0 all downloaded, 1 some tracks failed, 2 usage/config error.
@@ -248,6 +267,30 @@ const cookiesFromBrowser = opts.cookiesFromBrowser || cfg("cookies_from_browser"
 if (cookiesFile && !fs.existsSync(cookiesFile)) {
   console.error("Cookies file not found: " + cookiesFile);
   process.exit(EXIT_USAGE);
+}
+
+//////////////////////////////FOR SOULSEEK (slskd) ////////////////////////
+const { Slskd, pickCandidates, searchText } = require("./soulseek.js");
+const sources = String(opts.sources || cfg("sources") || "youtube")
+  .split(",")
+  .map((x) => x.trim().toLowerCase())
+  .filter(Boolean);
+if (!sources.length || sources.some((x) => !["youtube", "soulseek"].includes(x))) {
+  console.error("--source takes youtube and/or soulseek, comma separated (e.g. soulseek,youtube)");
+  process.exit(EXIT_USAGE);
+}
+const slskdConf = {
+  url: opts.slskdUrl || cfg("slskd.url"),
+  apiKey: opts.slskdApiKey || process.env.MUSICDL_SLSKD_API_KEY || cfg("slskd.api_key"),
+  downloadsDir: expandHome(opts.slskdDownloads || cfg("slskd.downloads_dir")),
+};
+let slsk = null; // set in main() when Soulseek is wanted and slskd is logged in
+if (sources.includes("soulseek")) {
+  const missing = ["url", "apiKey", "downloadsDir"].filter((k) => !slskdConf[k]);
+  if (missing.length) {
+    console.error("Soulseek needs --slskd-url, --slskd-api-key and --slskd-downloads (or slskd.* in the config file)");
+    process.exit(EXIT_USAGE);
+  }
 }
 
 function commandExists(cmd) {
@@ -381,7 +424,18 @@ async function main() {
     process.exit(EXIT_USAGE);
   }
 
-  checkYtDlp();
+  if (sources.includes("soulseek")) {
+    const c = new Slskd({ ...slskdConf, log });
+    if (await c.ready()) slsk = c;
+    else
+      log(
+        `slskd at ${slskdConf.url} is not reachable or not logged in to Soulseek` +
+          (sources.includes("youtube") ? "; using YouTube only" : ""),
+        "yellow"
+      );
+    if (!slsk && !sources.includes("youtube")) process.exit(EXIT_FAILED);
+  }
+  if (sources.includes("youtube")) checkYtDlp();
 
   if (/open\.spotify\.com\/|^spotify:(track|album|playlist):/.test(query)) {
     startDownload(query);
@@ -546,6 +600,8 @@ function recordFile(spotifyObj, song, filepath, existing) {
     artist: song.artist.join(", "),
     album: song.album,
     spotifyId: song.spotifyId,
+    source: existing ? null : song.source || "youtube",
+    format: existing ? null : song.sourceFormat || "youtube",
     existing: !!existing,
   });
 }
@@ -598,6 +654,13 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     }
   }
 
+  // Soulseek first when it comes first in --source (lossless/320k files, no YouTube involved)
+  if (slsk && sources[0] === "soulseek") {
+    if (await downloadFromSoulseek(spotifyObj, song, dir, currID)) return;
+    if (!sources.includes("youtube")) return markFailed(spotifyObj, song, dir, currID, song.soulseekError || "not found on Soulseek");
+  }
+  if (!sources.includes("youtube")) return markFailed(spotifyObj, song, dir, currID, "no source left");
+
   // Debug: show the YouTube search query
   log(
     `[DEBUG] Searching YouTube for: "${song.artist[0]} - ${song.title} official audio"`,
@@ -613,6 +676,7 @@ async function downloadAndSave(spotifyObj, dir, currID) {
   );
 
   if (!song.link) {
+    if (slsk && sources[0] === "youtube" && !song.triedSoulseek && (await downloadFromSoulseek(spotifyObj, song, dir, currID))) return;
     return markFailed(spotifyObj, song, dir, currID, "no YouTube video found");
   }
 
@@ -776,9 +840,55 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     if (err.stack) log(`[DEBUG] Error stack:\n${err.stack}`, "red");
     // Debug: show problematic YouTube link
     log(`[DEBUG] Problematic YouTube link: ${song.link}`, "red");
+    // YouTube first and it failed: try Soulseek before giving up
+    if (slsk && sources[0] === "youtube" && !song.triedSoulseek) {
+      if (await downloadFromSoulseek(spotifyObj, song, dir, currID)) return;
+    }
     markFailed(spotifyObj, song, dir, currID, err.message);
   }
   /////////////////////////////////////////
+}
+
+// Search Soulseek through slskd, download the best match and hand it to the encoder.
+// Returns true when the file is on its way (DownloadAndEncode takes over), false otherwise.
+async function downloadFromSoulseek(spotifyObj, song, dir, currID) {
+  song.triedSoulseek = true;
+  const text = searchText(song);
+  bars[currID].options.format = `{bar} | Soulseek search: ${song.id}. ${song.fullTitle}`;
+  bars[currID].update(0);
+  log(`[DEBUG] Soulseek search: "${text}"`, "blue");
+  let candidates = [];
+  try {
+    candidates = pickCandidates(await slsk.search(text), song);
+  } catch (e) {
+    song.soulseekError = "Soulseek search failed: " + e.message;
+    log(`[DEBUG] ${song.soulseekError}`, "yellow");
+    return false;
+  }
+  log(`[DEBUG] Soulseek: ${candidates.length} matching files`, "blue");
+  if (!candidates.length) {
+    song.soulseekError = "not found on Soulseek";
+    return false;
+  }
+  for (const c of candidates.slice(0, 4)) {
+    log(`[DEBUG] Soulseek try: ${c.username} ${c.filename} (${c.reasons.join(", ")}, score ${c.score})`, "blue");
+    bars[currID].options.format = `{bar} | Soulseek (${c.ext}): ${song.id}. ${song.fullTitle}`;
+    try {
+      const local = await slsk.download(c);
+      log(`[DEBUG] Soulseek download done: ${local}`, "green");
+      song.source = "soulseek";
+      song.sourceFormat = c.ext;
+      const filepath = songPath(spotifyObj, song, dir);
+      fs.mkdirSync(path.dirname(filepath), { recursive: true });
+      // mp3 is copied as is (no second lossy encode); everything else becomes a 320k mp3
+      DownloadAndEncode(fs.createReadStream(local), spotifyObj, song, filepath, 320, dir, currID, local, c.ext === "mp3");
+      return true;
+    } catch (e) {
+      song.soulseekError = "Soulseek: " + e.message;
+      log(`[DEBUG] Soulseek try failed: ${e.message}`, "yellow");
+    }
+  }
+  return false;
 }
 
 function DownloadAndEncode(
@@ -789,16 +899,17 @@ function DownloadAndEncode(
   audioBitrate,
   dir,
   currID,
-  tempFile = null
+  tempFile = null,
+  copyAudio = false
 ) {
-  let outputOptions = ["-id3v2_version", "4"];
+  // audio only (drops embedded cover "video" streams), old tags dropped: ours are written after
+  let outputOptions = ["-id3v2_version", "4", "-map", "0:a:0", "-map_metadata", "-1"];
 
   //Start encoding
-  const enc = new ffmpeg(audioReadableStream)
-    .audioBitrate(audioBitrate || 192)
-    .withAudioCodec("libmp3lame")
-    .toFormat("mp3")
-    .outputOptions(...outputOptions);
+  const enc = new ffmpeg(audioReadableStream);
+  if (copyAudio) enc.withAudioCodec("copy");
+  else enc.audioBitrate(audioBitrate || 192).withAudioCodec("libmp3lame");
+  enc.toFormat("mp3").outputOptions(...outputOptions);
 
   enc.on("start", function (obj) {
     bars[
@@ -826,6 +937,11 @@ function DownloadAndEncode(
       try {
         fs.unlinkSync(tempFile);
         log(`[DEBUG] Cleaned up temp file: ${tempFile}`, "blue");
+        if (song.source === "soulseek") {
+          try {
+            fs.rmdirSync(path.dirname(tempFile)); // slskd's per-folder dir, only when now empty
+          } catch (e) {}
+        }
       } catch (e) {
         log(`[DEBUG] Failed to clean up temp file: ${e.message}`, "yellow");
       }
