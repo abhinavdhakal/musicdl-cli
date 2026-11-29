@@ -101,6 +101,7 @@ function parseArgs(argv) {
     } else if (a === "--json") opts.json = true;
     else if (a === "--skip-existing") opts.skipExisting = true;
     else if (a === "--keep-format") opts.keepFormat = true;
+    else if (a === "--events") opts.events = true;
     else if (a === "--resume") opts.resume = true;
     else if (a === "--no-resume") opts.resume = false;
     else if (a === "-y" || a === "--yes") opts.yes = true;
@@ -147,6 +148,8 @@ Options:
                                   artist-album: <Album Artist>/<Album>/<Artist> - <Title>.mp3, a
                                   library layout for music servers (Navidrome, Jellyfin, Plex)
       --skip-existing             Don't download songs whose file already exists (any audio format)
+      --events                    Print a JSON line {"event":"ready",...} on stdout the moment a song's
+                                  audio file is in place (lyrics/cover/tags may still follow)
       --keep-format               Keep Soulseek files in their own format (FLAC stays FLAC, tags written
                                   without re-encoding): much faster; convert later if you want mp3
       --json                      Print a JSON summary (files, failures) on stdout, messages on stderr
@@ -273,7 +276,7 @@ if (cookiesFile && !fs.existsSync(cookiesFile)) {
 }
 
 //////////////////////////////FOR SOULSEEK (slskd) ////////////////////////
-const { Slskd, pickCandidates, searchText } = require("./soulseek.js");
+const { Slskd, pickCandidates, searchTexts } = require("./soulseek.js");
 const sources = String(opts.sources || cfg("sources") || "youtube")
   .split(",")
   .map((x) => x.trim().toLowerCase())
@@ -875,19 +878,24 @@ async function downloadAndSave(spotifyObj, dir, currID) {
 // Returns true when the file is on its way (DownloadAndEncode takes over), false otherwise.
 async function downloadFromSoulseek(spotifyObj, song, dir, currID) {
   song.triedSoulseek = true;
-  const text = searchText(song);
   bars[currID].options.format = `{bar} | Soulseek search: ${song.id}. ${song.fullTitle}`;
   bars[currID].update(0);
-  log(`[DEBUG] Soulseek search: "${text}"`, "blue");
   let candidates = [];
-  try {
-    candidates = pickCandidates(await slsk.search(text), song);
-  } catch (e) {
-    song.soulseekError = "Soulseek search failed: " + e.message;
-    log(`[DEBUG] ${song.soulseekError}`, "yellow");
-    return false;
+  for (const text of searchTexts(song)) {
+    log(`[DEBUG] Soulseek search: "${text}"`, "blue");
+    let raw;
+    try {
+      raw = await slsk.search(text);
+    } catch (e) {
+      song.soulseekError = "Soulseek search failed: " + e.message;
+      log(`[DEBUG] ${song.soulseekError}`, "yellow");
+      return false;
+    }
+    candidates = pickCandidates(raw, song);
+    log(`[DEBUG] Soulseek: ${candidates.length} matching files (${raw.length} answers)`, "blue");
+    if (candidates.length) break;
+    if (raw.length) break;          // people answered but nothing fit: another wording won't help much
   }
-  log(`[DEBUG] Soulseek: ${candidates.length} matching files`, "blue");
   if (!candidates.length) {
     song.soulseekError = "not found on Soulseek";
     return false;
@@ -1019,6 +1027,13 @@ function KeepFormat(local, spotifyObj, song, filepath, keep, dir, currID) {
 
 // After the audio file is in place: temp cleanup, tags (mp3), lyrics, folder cover, bookkeeping
 async function finishSong(spotifyObj, song, filepath, dir, currID, tempFile, isMp3) {
+  if (opts.events) {
+    // the audio is playable now; the rest (mp3 tags, lyrics, folder cover) follows
+    stdoutWrite(
+      JSON.stringify({ event: "ready", path: filepath, title: song.title, artist: song.artist.join(", "),
+                       album: song.album, source: song.source || "youtube", format: path.extname(filepath).slice(1) }) + "\n"
+    );
+  }
   {
     // Clean up temp file if it exists
     if (tempFile && fs.existsSync(tempFile)) {

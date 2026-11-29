@@ -40,6 +40,18 @@ function searchText(song) {
   return [...new Set(words)].slice(0, 10).join(" ");
 }
 
+// Searches to try in order. The Soulseek server silently drops searches containing some artist
+// names (they return nothing), so after "artist title" try "album title" and the bare title; the
+// candidate filter still requires the artist in the file's path, so a bare title stays safe.
+function searchTexts(song) {
+  const title = tokens(cleanTitle(song.title));
+  const album = tokens(cleanTitle(song.album || "")).filter((t) => !title.includes(t));
+  const out = [searchText(song)];
+  if (album.length) out.push([...new Set([...album.slice(0, 4), ...title])].slice(0, 10).join(" "));
+  if (title.join("").length >= 6) out.push(title.slice(0, 10).join(" "));
+  return [...new Set(out)];
+}
+
 function extOf(filename) {
   const m = String(filename).toLowerCase().match(/\.([a-z0-9]{2,4})$/);
   return m ? m[1] : "";
@@ -175,6 +187,8 @@ class Slskd {
       const s = await this.api("GET", `/searches/${id}`);
       if (String(s.state).includes("Completed")) { done = true; break; }
       if (Date.now() - started > 6000 && (s.responseCount || 0) >= 25) break;
+      // nobody answered at all: usually a phrase the server drops; let the caller try other words
+      if (Date.now() - started > 5000 && !(s.responseCount || 0)) break;
     }
     // slskd only hands out the responses of a finished search: stop it first when we leave early
     if (!done) {
@@ -198,13 +212,14 @@ class Slskd {
 
   // Download one file; resolves to its local path. Gives up when the peer doesn't start
   // sending within startTimeout or the transfer ends badly / stalls.
-  async download(c, { startTimeoutMs = 45000, totalTimeoutMs = 8 * 60000 } = {}) {
+  async download(c, { startTimeoutMs = 20000, stallTimeoutMs = 15000, totalTimeoutMs = 8 * 60000 } = {}) {
     const t0 = Date.now();
+    let lastBytes = -1, lastMove = Date.now();
     await this.api("POST", `/transfers/downloads/${encodeURIComponent(c.username)}`, [{ filename: c.filename, size: c.size }]);
     let started = false;
     let last = null;
     while (Date.now() - t0 < totalTimeoutMs) {
-      await sleep(2000);
+      await sleep(1000);
       const f = await this.transfer(c.username, c.filename);
       if (!f) continue;
       last = f;
@@ -218,6 +233,13 @@ class Slskd {
       if (/Errored|Rejected|Cancelled|TimedOut|Failed|Aborted/.test(st)) throw new Error(`peer transfer ${st}`);
       if (st.includes("InProgress")) started = true;
       if (!started && Date.now() - t0 > startTimeoutMs) break;
+      // a peer that stops sending mid-file: give up and try the next one
+      const b = Number(f.bytesTransferred || 0);
+      if (b !== lastBytes) { lastBytes = b; lastMove = Date.now(); }
+      else if (started && Date.now() - lastMove > stallTimeoutMs) {
+        if (last) this.api("DELETE", `/transfers/downloads/${encodeURIComponent(c.username)}/${last.id}?remove=true`).catch(() => {});
+        throw new Error("transfer stalled");
+      }
     }
     if (last) this.api("DELETE", `/transfers/downloads/${encodeURIComponent(c.username)}/${last.id}?remove=true`).catch(() => {});
     throw new Error(started ? "transfer too slow (timed out)" : `peer did not start sending (${last ? last.state : "no transfer"})`);
@@ -250,4 +272,4 @@ class Slskd {
   }
 }
 
-module.exports = { pickCandidates, searchText, cleanTitle, norm, Slskd };
+module.exports = { pickCandidates, searchText, searchTexts, cleanTitle, norm, Slskd };

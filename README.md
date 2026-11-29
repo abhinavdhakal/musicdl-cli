@@ -141,6 +141,14 @@ musicdl-cli --layout artist-album --skip-existing -o ~/Music "https://open.spoti
 
 Songs are saved as `<Album Artist>/<Album>/<Artist> - <Title>.mp3` with a `cover.jpg` per album and an album-artist tag, so the same song requested twice (from an album, a playlist or by name) lands in one place. `--skip-existing` skips songs that are already there. A list's own files (resume state, `playlist.m3u8`) go to a hidden `.musicdl/` folder that music servers ignore.
 
+### Play while it downloads
+
+`--events` writes one JSON line per finished song to stdout as soon as the audio file exists (lyrics, cover and MP3 tags may still follow), next to the usual `--json` summary at the end:
+
+```json
+{"event":"ready","path":"/music/MGMT/Oracular Spectacular/MGMT - Electric Feel.flac","title":"Electric Feel","artist":"MGMT","album":"Oracular Spectacular","source":"soulseek","format":"flac"}
+```
+
 ### Keep the original format (fastest)
 
 With `--keep-format`, files from Soulseek are written as they are: FLAC stays FLAC, M4A/OGG/Opus keep their codec, and other lossless formats (WAV, AIFF, ...) become FLAC. Tags are written with a stream copy, so a song is in the library seconds after the download instead of waiting for an MP3 encode. Use it when you want to start listening right away and convert later (or never). `--skip-existing` recognizes a song in any of these formats. Without Soulseek (YouTube downloads) the output is MP3 as before.
@@ -200,6 +208,11 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.8.0
+- **New**: `--events` prints `{"event":"ready","path":...}` on stdout the moment a song's audio is in place, before lyrics/cover, so a player can start right away
+- **Improved**: Soulseek searches that get no answers at all (the server drops some artist names) are retried as "album title" and then "title"; the artist must still appear in the file's path
+- **Improved**: Soulseek peers that don't start within 20 s or stop sending for 15 s are skipped sooner (next candidate)
 
 ### v3.7.1
 - **Fixed**: Soulseek searches that ended early (enough answers before the timeout) returned no files, because slskd only hands out the answers of a finished search; the search is now stopped first
