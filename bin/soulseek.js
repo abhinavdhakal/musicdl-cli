@@ -169,11 +169,21 @@ class Slskd {
     await this.api("POST", "/searches", { id, searchText: text, searchTimeout: timeoutMs, filterResponses: true, minimumResponseFileCount: 1, responseLimit: 200, fileLimit: 20000 });
     const started = Date.now();
     // stop early once enough good answers are in (results keep trickling in until the timeout)
+    let done = false;
     while (Date.now() - started < timeoutMs + 5000) {
       await sleep(1500);
       const s = await this.api("GET", `/searches/${id}`);
-      if (String(s.state).includes("Completed")) break;
+      if (String(s.state).includes("Completed")) { done = true; break; }
       if (Date.now() - started > 6000 && (s.responseCount || 0) >= 25) break;
+    }
+    // slskd only hands out the responses of a finished search: stop it first when we leave early
+    if (!done) {
+      await this.api("PUT", `/searches/${id}`).catch(() => {});
+      for (let i = 0; i < 10; i++) {
+        const s = await this.api("GET", `/searches/${id}`).catch(() => null);
+        if (s && String(s.state).includes("Completed")) break;
+        await sleep(300);
+      }
     }
     const responses = (await this.api("GET", `/searches/${id}/responses`)) || [];
     this.api("DELETE", `/searches/${id}`).catch(() => {});

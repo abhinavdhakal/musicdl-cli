@@ -201,6 +201,9 @@ Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
 
+### v3.7.1
+- **Fixed**: Soulseek searches that ended early (enough answers before the timeout) returned no files, because slskd only hands out the answers of a finished search; the search is now stopped first
+
 ### v3.7.0
 - **New**: `--keep-format` keeps Soulseek files in their own format (FLAC, M4A, OGG, Opus; other lossless becomes FLAC) with tags written by stream copy: no re-encode, much faster
 - **Improved**: `--skip-existing` finds a song in any of those formats, not only MP3

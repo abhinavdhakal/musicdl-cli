@@ -1,6 +1,6 @@
 {
   "name": "musicdl-cli",
-  "version": "3.7.0",
+  "version": "3.7.1",
   "description": "Download songs, albums and playlists from Spotify links or song names as tagged MP3s (via yt-dlp or Soulseek/slskd).",
   "main": "bin/index.js",
   "scripts": {
