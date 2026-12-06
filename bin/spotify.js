@@ -116,11 +116,6 @@ module.exports = class Spotify {
 			result = await request.get(APIOptions);
 
 
-
-
-
-
-
 			if (result.statusCode == 400) {
 				console.error("Invalid arguments!");
 				return false;

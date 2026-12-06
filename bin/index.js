@@ -20,6 +20,9 @@ const inquirer = require("inquirer");
 const filenameConverter = require('filename-converter');
 
 
+//const youtubeMusicApi = require("node-youtube-music");
+
+const ytMusicApi = require("ytmusic-api")
 
 const lastfm = new LastFM("43cc7377dd1e2dc13bf74948df183dd7", {
   userAgent: "MyApp/1.0.0 (http://example.com)",
@@ -367,10 +370,11 @@ function DownloadAndEncode(
 
 async function downloadPlaylistInfos(spotifyObj, dir) {
   downloadImg(spotifyObj.imgUrl, dir + "/cover.jpg", () => {});
-  let playlistFile = fs.createWriteStream(dir + "/playlist.m3u8");
-  let playlistString = "";
+  let playlistFile = fs.createWriteStream(dir + `/${spotifyObj.name}.m3u8`);
+  let playlistString = "#EXTM3U\n";
   spotifyObj.songsArray.forEach((song) => {
-    playlistString = playlistString + `${song.id}. ${song.fullTitle}.mp3\n`;
+    playlistString += `#EXTINF:${song.duration}, ${song.artist[0]} - ${song.title}\n`;
+	  playlistString += `./${song.id}. ${song.fullTitle}.mp3\n`
   });
 
   playlistFile.write(playlistString, (err) => {
@@ -460,6 +464,8 @@ async function spotifyToArray(link) {
         artists[0] + " - " + (item.track || item)?.name
       );
 
+	  //console.log (spotifyInfosByURL)
+
     let songInfos = {
       id: index + 1,
       title: (item.track || item)?.name,
@@ -514,6 +520,13 @@ async function getYtLink(song) {
     let videos = await youtube.search(
       song.artist[0] + " - " + song.title + " official audio"
     );
+
+
+	  let videos2 = await ytMusicApi.search(
+      song.artist[0] + " - " + song.title + " official audio"
+	  )
+
+	  console.log(video2)
     link = videos?.videos[0]?.link;
     song.ytDuration = videos?.videos[0]?.duration;
   } catch (err) {
