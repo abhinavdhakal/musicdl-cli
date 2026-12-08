@@ -171,6 +171,8 @@ musicdl-cli --cookies ~/youtube-cookies.txt "lost frank ocean"
 
 Tips: use a spare account, export the cookies from a private/incognito window and close that window afterwards (YouTube rotates cookies of open sessions, which makes the exported copy stop working). If the error comes back, update yt-dlp first, then re-export the cookies.
 
+musicdl-cli hands yt-dlp a private copy of your cookies.txt for each run, so your file is never rewritten (yt-dlp's write-back used to strip the login cookies once YouTube dropped the session). If the file holds no login cookies (`SID`, `__Secure-1PSID`, `__Secure-3PSID`, `SAPISID`, `LOGIN_INFO`), the error message says so: that session is gone and only a fresh export helps. PO-token providers and other player clients do not get past this block when YouTube has flagged your IP.
+
 ## Soulseek (lossless files, no YouTube block)
 
 musicdl-cli can fetch the audio from the [Soulseek](https://www.slsknet.org/) network through a running [slskd](https://github.com/slskd/slskd) instance, and use YouTube only as a fallback. Spotify still provides the names, tags and cover art.
@@ -208,6 +210,11 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.8.1
+- **Fixed**: yt-dlp now gets a private per-run copy of the cookies file, so its write-back can no longer strip the login cookies from your file, and parallel runs no longer race on it
+- **New**: Warning when the cookies file holds no YouTube login cookies (logged out / rotated session)
+- **Improved**: After YouTube's "not a bot" block, the cookie-less fallbacks (play-dl, youtubei.js, ytdl-core) are skipped: they hit the same block and only cost time
 
 ### v3.8.0
 - **New**: `--events` prints `{"event":"ready","path":...}` on stdout the moment a song's audio is in place, before lyrics/cover, so a player can start right away

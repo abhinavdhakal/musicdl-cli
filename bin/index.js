@@ -274,6 +274,22 @@ if (cookiesFile && !fs.existsSync(cookiesFile)) {
   console.error("Cookies file not found: " + cookiesFile);
   process.exit(EXIT_USAGE);
 }
+// yt-dlp gets a private copy: its cookie write-back must never strip the user's file
+// (a dropped session would wipe the login cookies for every later run)
+const cookieHelpers = require("./cookies.js");
+let cookiesRun = null; // { file, cleanup } of the per-run copy
+let cookiesMissing = []; // login cookies the file lacks, for the warnings
+if (cookiesFile) {
+  cookiesMissing = cookieHelpers.missingLoginCookies(fs.readFileSync(cookiesFile, "utf8"));
+  cookiesRun = cookieHelpers.privateCopy(cookiesFile);
+  process.on("exit", cookiesRun.cleanup);
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+      cookiesRun.cleanup();
+      process.exit(128 + (sig === "SIGINT" ? 2 : 15));
+    });
+  }
+}
 
 //////////////////////////////FOR SOULSEEK (slskd) ////////////////////////
 const { Slskd, pickCandidates, searchTexts } = require("./soulseek.js");
@@ -320,7 +336,7 @@ function ytDlpVersion() {
 // Options shared by every yt-dlp call: cookies and a JS runtime for YouTube's player challenges
 function ytDlpCommonArgs() {
   const a = [];
-  if (cookiesFile) a.push("--cookies", cookiesFile);
+  if (cookiesRun) a.push("--cookies", cookiesRun.file);
   else if (cookiesFromBrowser) a.push("--cookies-from-browser", cookiesFromBrowser);
   // yt-dlp only uses deno by default; fall back to the node that runs this tool
   if (!commandExists("deno") && ytDlpInfo.version && ytDlpInfo.version >= "2025.11.12") {
@@ -341,6 +357,13 @@ function checkYtDlp() {
     log(`yt-dlp not found (${ytDlpBin}). Downloads fall back to slower, less reliable methods.`, "yellow");
     log(`Install it: pip install -U "yt-dlp[default]"  (or brew install yt-dlp)`, "yellow");
     return;
+  }
+  if (cookiesFile && cookiesMissing.length) {
+    log(
+      `[DEBUG] Cookie file has no YouTube login (missing ${cookiesMissing.join(", ")}): YouTube sees it as logged out. ` +
+        "Export fresh cookies from a private/incognito window while logged in, then close that window.",
+      "yellow"
+    );
   }
   const m = ytDlpInfo.version.match(/^(\d{4})\.(\d{2})\.(\d{2})/);
   if (m) {
@@ -474,7 +497,10 @@ function finish(spotifyObj, dir) {
   if (botBlocked) {
     log(
       "\nYouTube blocked the download (\"Sign in to confirm you're not a bot\").\n" +
-        (cookiesFile || cookiesFromBrowser
+        (cookiesFile && cookiesMissing.length
+          ? `Your cookie file holds no YouTube login (missing ${cookiesMissing.join(", ")}), so the session was logged out or rotated.\n` +
+            "Export fresh ones from a private/incognito window while logged in, then close that window.\n"
+          : cookiesFile || cookiesFromBrowser
           ? "Your cookies were rejected or have expired: export fresh ones from a private/incognito window, then close that window.\n"
           : "Pass YouTube cookies: --cookies cookies.txt (Netscape format) or --cookies-from-browser firefox,\n" +
             'or set "cookies" in the config file.\n') +
@@ -744,6 +770,9 @@ async function downloadAndSave(spotifyObj, dir, currID) {
         `[DEBUG] yt-dlp failed or not available: ${ytDlpErr.message}`,
         "yellow"
       );
+      // The JS fallbacks below use no cookies, from the same IP: when yt-dlp hit the
+      // sign-in wall they can only hit it too (each costs seconds), so give up on YouTube here
+      if (isBotBlock(ytDlpErr.message)) throw ytDlpErr;
 
       // Try play-dl first (most reliable currently)
       try {
