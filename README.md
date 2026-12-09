@@ -192,6 +192,26 @@ Or in the config file: `"sources": "soulseek,youtube"`, `"slskd": { "url": "..."
 - `--source youtube,soulseek` uses YouTube first and Soulseek only when YouTube fails; `--source soulseek` never touches YouTube.
 - Soulseek is peer-to-peer: other users see your IP address. Run slskd behind a VPN if that matters to you, and share something back (most users expect it).
 
+## Deezer (128k MP3 with a free account, no YouTube block)
+
+`--source deezer` downloads the song from Deezer with [streamrip](https://github.com/nathom/streamrip) (`pip install streamrip`, gives the `rip` command; it needs Python 3.13 or older), logged in with the `arl` cookie of a Deezer account. Use a spare account: Deezer may ban accounts that download a lot.
+
+```bash
+export MUSICDL_DEEZER_ARL=...           # keeps it out of 'ps'; or "deezer": { "arl": "..." } in the config
+musicdl-cli --source soulseek,deezer,youtube --streamrip ~/.venv-streamrip/bin/rip "common people pulp"
+```
+
+- The song is found with Deezer's public search (title + artist must match, length within 15 s, live/cover/remix versions ranked down) and tagged like every other download.
+- A free account gets 128 kbps MP3 (`--deezer-quality 0`, the default); 1 = 320k and 2 = FLAC need a paid plan.
+- The ARL only goes into a private temp config file (mode 600) that is deleted when the run ends.
+
+## Without Spotify Premium
+
+Since 2026, Spotify's Web API answers 403 "Active premium subscription required for the owner of the app" when the developer account has no Premium. musicdl-cli checks this once per run and then works without the API:
+
+- **Song searches** use Deezer's public catalogue for the title, artists, album, cover, date and track number.
+- **Spotify track, album and playlist links** are read from Spotify's public embed page (no login), and each song's album details come from Deezer. The embed page lists only the **first 100 tracks of a playlist**; a warning says so when a playlist is cut.
+
 ## Scripts, cron and services
 
 - When no terminal is attached, musicdl-cli never asks questions: an unfinished playlist download starts fresh unless you pass `--resume`.
@@ -210,6 +230,11 @@ Debug logs are automatically saved to:
 Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
+
+### v3.9.0
+- **New**: `--source deezer` (streamrip + Deezer ARL), usable in any order, e.g. `--source soulseek,deezer,youtube`; `--streamrip`, `--deezer-quality`
+- **New**: Works without Spotify Premium: searches use Deezer's catalogue, Spotify links use the public embed page (playlists: first 100 tracks)
+- **Improved**: Sources after `youtube` in `--source` are all tried when YouTube fails, not only Soulseek
 
 ### v3.8.1
 - **Fixed**: yt-dlp now gets a private per-run copy of the cookies file, so its write-back can no longer strip the login cookies from your file, and parallel runs no longer race on it

@@ -95,6 +95,16 @@ function parseArgs(argv) {
     } else if (a === "--slskd-downloads") {
       opts.slskdDownloads = needValue(i, a);
       i++;
+    } else if (a === "--streamrip") {
+      opts.streamrip = needValue(i, a);
+      i++;
+    } else if (a === "--deezer-quality") {
+      opts.deezerQuality = needValue(i, a);
+      i++;
+      if (!["0", "1", "2"].includes(opts.deezerQuality)) {
+        console.error("--deezer-quality must be 0 (128k, free accounts), 1 (320k) or 2 (FLAC)");
+        process.exit(EXIT_USAGE);
+      }
     } else if (a === "--log-file") {
       opts.logFile = needValue(i, a);
       i++;
@@ -154,11 +164,14 @@ Options:
                                   without re-encoding): much faster; convert later if you want mp3
       --json                      Print a JSON summary (files, failures) on stdout, messages on stderr
       --log-file <path>           Write the debug log here instead of next to the config file
-      --source <list>             Where to get the audio, in order: youtube (default) and/or soulseek,
-                                  e.g. --source soulseek,youtube (Soulseek first, YouTube as fallback)
+      --source <list>             Where to get the audio, in order: youtube (default), soulseek, deezer,
+                                  e.g. --source soulseek,deezer,youtube (tried left to right)
       --slskd-url <url>           slskd (Soulseek client) web/API address, e.g. http://127.0.0.1:5030
       --slskd-api-key <key>       slskd API key (or env MUSICDL_SLSKD_API_KEY, keeps it out of 'ps')
       --slskd-downloads <dir>     slskd's downloads directory as seen from this machine
+      --streamrip <path>          streamrip's 'rip' executable, used for --source deezer
+                                  (Deezer ARL from env MUSICDL_DEEZER_ARL or deezer.arl in the config)
+      --deezer-quality <0|1|2>    0 = 128k MP3 (default, all a free account gets), 1 = 320k, 2 = FLAC
 
 Examples:
   musicdl-cli "never gonna give you up"
@@ -180,7 +193,8 @@ Configuration:
   Config file is stored at: ${configPath()}
   Keys: Download_Directory, spotify.clientID, spotify.clientSecret,
         cookies, cookies_from_browser, yt_dlp_path, sources,
-        slskd.url, slskd.api_key, slskd.downloads_dir
+        slskd.url, slskd.api_key, slskd.downloads_dir,
+        streamrip_path, deezer.arl, deezer.quality
 
 Debug logs are stored next to the config file (musicdl-cli.log).
 Exit codes: 0 all downloaded, 1 some tracks failed, 2 usage/config error.
@@ -297,10 +311,12 @@ const sources = String(opts.sources || cfg("sources") || "youtube")
   .split(",")
   .map((x) => x.trim().toLowerCase())
   .filter(Boolean);
-if (!sources.length || sources.some((x) => !["youtube", "soulseek"].includes(x))) {
-  console.error("--source takes youtube and/or soulseek, comma separated (e.g. soulseek,youtube)");
+if (!sources.length || sources.some((x) => !["youtube", "soulseek", "deezer"].includes(x))) {
+  console.error("--source takes youtube, soulseek and/or deezer, comma separated (e.g. soulseek,deezer,youtube)");
   process.exit(EXIT_USAGE);
 }
+const { Deezer } = require("./deezer.js");
+let dz = null; // set in main() when Deezer is wanted and an ARL is configured
 const slskdConf = {
   url: opts.slskdUrl || cfg("slskd.url"),
   apiKey: opts.slskdApiKey || process.env.MUSICDL_SLSKD_API_KEY || cfg("slskd.api_key"),
@@ -462,7 +478,21 @@ async function main() {
           (sources.includes("youtube") ? "; using YouTube only" : ""),
         "yellow"
       );
-    if (!slsk && !sources.includes("youtube")) process.exit(EXIT_FAILED);
+    if (!slsk && !sources.includes("youtube") && !sources.includes("deezer")) process.exit(EXIT_FAILED);
+  }
+  if (sources.includes("deezer")) {
+    const arl = process.env.MUSICDL_DEEZER_ARL || cfg("deezer.arl");
+    if (!arl) log("Deezer needs an ARL (env MUSICDL_DEEZER_ARL or deezer.arl in the config); skipping Deezer", "yellow");
+    else {
+      dz = new Deezer({
+        ripBin: expandHome(opts.streamrip || cfg("streamrip_path") || "rip"),
+        arl,
+        quality: Number(opts.deezerQuality || cfg("deezer.quality") || 0),
+        log,
+      });
+      process.on("exit", () => dz && dz.cleanup());
+    }
+    if (!dz && !slsk && !sources.includes("youtube")) process.exit(EXIT_FAILED);
   }
   if (sources.includes("youtube")) checkYtDlp();
 
@@ -705,12 +735,10 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     }
   }
 
-  // Soulseek first when it comes first in --source (lossless/320k files, no YouTube involved)
-  if (slsk && sources[0] === "soulseek") {
-    if (await downloadFromSoulseek(spotifyObj, song, dir, currID)) return;
-    if (!sources.includes("youtube")) return markFailed(spotifyObj, song, dir, currID, song.soulseekError || "not found on Soulseek");
-  }
-  if (!sources.includes("youtube")) return markFailed(spotifyObj, song, dir, currID, "no source left");
+  // Sources listed before youtube in --source, left to right (Soulseek, Deezer: no YouTube involved)
+  const ytIndex = sources.indexOf("youtube");
+  if (await tryOtherSources(spotifyObj, song, dir, currID, ytIndex < 0 ? sources : sources.slice(0, ytIndex))) return;
+  if (ytIndex < 0) return markFailed(spotifyObj, song, dir, currID, otherSourcesError(song) || "no source left");
 
   // Debug: show the YouTube search query
   log(
@@ -727,7 +755,7 @@ async function downloadAndSave(spotifyObj, dir, currID) {
   );
 
   if (!song.link) {
-    if (slsk && sources[0] === "youtube" && !song.triedSoulseek && (await downloadFromSoulseek(spotifyObj, song, dir, currID))) return;
+    if (await tryOtherSources(spotifyObj, song, dir, currID, sources)) return;
     return markFailed(spotifyObj, song, dir, currID, "no YouTube video found");
   }
 
@@ -895,12 +923,73 @@ async function downloadAndSave(spotifyObj, dir, currID) {
     // Debug: show problematic YouTube link
     log(`[DEBUG] Problematic YouTube link: ${song.link}`, "red");
     // YouTube first and it failed: try Soulseek before giving up
-    if (slsk && sources[0] === "youtube" && !song.triedSoulseek) {
-      if (await downloadFromSoulseek(spotifyObj, song, dir, currID)) return;
-    }
+    // YouTube failed: try the sources not tried yet (those listed after youtube)
+    if (await tryOtherSources(spotifyObj, song, dir, currID, sources)) return;
     markFailed(spotifyObj, song, dir, currID, err.message);
   }
   /////////////////////////////////////////
+}
+
+// Try the non-YouTube sources in `list` that are set up and not tried yet for this song, in order.
+// Returns true when one of them has the file on its way to the encoder.
+async function tryOtherSources(spotifyObj, song, dir, currID, list) {
+  for (const s of list) {
+    if (s === "soulseek" && slsk && !song.triedSoulseek) {
+      if (await downloadFromSoulseek(spotifyObj, song, dir, currID)) return true;
+    } else if (s === "deezer" && dz && !song.triedDeezer) {
+      if (await downloadFromDeezer(spotifyObj, song, dir, currID)) return true;
+    }
+  }
+  return false;
+}
+
+function otherSourcesError(song) {
+  return [song.soulseekError, song.deezerError].filter(Boolean).join("; ");
+}
+
+// Find the song on Deezer (public search API), download it with streamrip and hand it to the encoder.
+async function downloadFromDeezer(spotifyObj, song, dir, currID) {
+  song.triedDeezer = true;
+  bars[currID].options.format = `{bar} | Deezer search: ${song.id}. ${song.fullTitle}`;
+  bars[currID].update(0);
+  let hit;
+  try {
+    hit = await dz.find(song);
+  } catch (e) {
+    song.deezerError = e.message;
+    log(`[DEBUG] ${song.deezerError}`, "yellow");
+    return false;
+  }
+  if (!hit) {
+    song.deezerError = "not found on Deezer";
+    log(`[DEBUG] Deezer: no match for "${song.fullTitle}"`, "yellow");
+    return false;
+  }
+  log(`[DEBUG] Deezer match: ${hit.id} ${hit.artist.name} - ${hit.title} (${hit.album.title}, ${hit.duration}s)`, "blue");
+  bars[currID].options.format = `{bar} | Deezer: ${song.id}. ${song.fullTitle}`;
+  let got;
+  try {
+    got = await dz.download(hit.id);
+  } catch (e) {
+    song.deezerError = "Deezer: " + e.message;
+    log(`[DEBUG] Deezer download failed: ${e.message}`, "yellow");
+    return false;
+  }
+  log(`[DEBUG] Deezer download done: ${got.file}`, "green");
+  song.source = "deezer";
+  song.sourceFormat = got.ext;
+  const keep = opts.keepFormat ? keepFormatTarget(got.ext) : null;
+  if (keep) {
+    const filepath = songPath(spotifyObj, song, dir, keep.ext);
+    fs.mkdirSync(path.dirname(filepath), { recursive: true });
+    KeepFormat(got.file, spotifyObj, song, filepath, keep, dir, currID);
+    return true;
+  }
+  const filepath = songPath(spotifyObj, song, dir);
+  fs.mkdirSync(path.dirname(filepath), { recursive: true });
+  // mp3 is copied as is (no second lossy encode); FLAC (paid accounts) becomes a 320k mp3
+  DownloadAndEncode(fs.createReadStream(got.file), spotifyObj, song, filepath, 320, dir, currID, got.file, got.ext === "mp3");
+  return true;
 }
 
 // Search Soulseek through slskd, download the best match and hand it to the encoder.
@@ -1011,6 +1100,7 @@ function DownloadAndEncode(
     if (tempFile && fs.existsSync(tempFile)) {
       try {
         fs.unlinkSync(tempFile);
+        if (song.source === "deezer") fs.rmdirSync(path.dirname(tempFile)); // our own temp folder
       } catch (e) {}
     }
     if (isBotBlock(err.message)) botBlocked = true;
@@ -1069,9 +1159,9 @@ async function finishSong(spotifyObj, song, filepath, dir, currID, tempFile, isM
       try {
         fs.unlinkSync(tempFile);
         log(`[DEBUG] Cleaned up temp file: ${tempFile}`, "blue");
-        if (song.source === "soulseek") {
+        if (song.source === "soulseek" || song.source === "deezer") {
           try {
-            fs.rmdirSync(path.dirname(tempFile)); // slskd's per-folder dir, only when now empty
+            fs.rmdirSync(path.dirname(tempFile)); // slskd's per-folder dir / our Deezer temp dir, only when now empty
           } catch (e) {}
         }
       } catch (e) {

@@ -2,6 +2,163 @@
 
 let axios = require('axios');
 let qs = require("qs");
+
+// Spotify answers 403 "Active premium subscription required for the owner of the app" when the
+// developer app's owner has no Premium. Song searches then use Deezer's public API (no account needed),
+// turned into Spotify-shaped track objects so the rest of musicdl-cli works unchanged.
+// Their ids look like "deezertrack<id>" (15+ alphanumerics, so they pass the track-URL pattern).
+const DEEZER_PREFIX = "deezertrack";
+
+function isPremiumBlock(error) {
+  const msg = JSON.stringify(error?.response?.data || "");
+  return error?.response?.status === 403 && /premium/i.test(msg);
+}
+
+function deezerToSpotify(t) {
+  const artists = (t.contributors && t.contributors.length ? t.contributors : [t.artist]).map((a) => ({ name: a.name }));
+  return {
+    type: "track",
+    id: DEEZER_PREFIX + t.id,
+    name: t.title_short || t.title,
+    artists,
+    album: {
+      name: t.album?.title || "",
+      images: t.album?.cover_xl ? [{ url: t.album.cover_xl }] : [],
+      release_date: t.release_date || t.album?.release_date || "",
+      artists: [{ name: t.artist?.name || artists[0]?.name }],
+    },
+    duration_ms: (t.duration || 0) * 1000,
+    track_number: t.track_position || 1,
+    popularity: 0,
+    preview_url: t.preview || null,
+    external_urls: { spotify: t.link || "" },
+  };
+}
+
+// Deezer's public API allows ~50 requests / 5 s and answers {"error":{"code":4}} (quota) past that: wait and retry
+async function deezerGet(url, params) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const r = await axios.get(url, { params, timeout: 15000 });
+    if (r.data && r.data.error && r.data.error.code === 4) {
+      await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
+      continue;
+    }
+    return r.data;
+  }
+  return null;
+}
+
+async function deezerTrack(id) {
+  try {
+    const d = await deezerGet(`https://api.deezer.com/track/${encodeURIComponent(id)}`);
+    if (!d || d.error) return false;
+    return deezerToSpotify(d);
+  } catch (e) {
+    return false;
+  }
+}
+
+async function deezerSearch(text, limit) {
+  try {
+    const d = await deezerGet("https://api.deezer.com/search/track", { q: text, limit });
+    const hits = (d && d.data) || [];
+    // full track objects carry the release date, track number and all artists
+    const full = await Promise.all(hits.map((h) => deezerTrack(h.id)));
+    return full.filter(Boolean);
+  } catch (e) {
+    console.error("Deezer search failed:", e.message);
+    return [];
+  }
+}
+
+// Spotify's public embed page (the player other websites embed) lists a playlist's / album's tracks
+// (title, artists, length) without any login. Playlists are cut at 100 tracks there.
+async function embedEntity(kind, id) {
+  try {
+    const r = await axios.get(`https://open.spotify.com/embed/${kind}/${id}`, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      timeout: 20000,
+      responseType: "text",
+    });
+    const m = String(r.data).match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    const e = m && JSON.parse(m[1])?.props?.pageProps?.state?.data?.entity;
+    return e || null;
+  } catch (err) {
+    console.error(`Spotify embed page for ${kind} ${id} failed: ${err.message}`);
+    return null;
+  }
+}
+
+function splitArtists(subtitle) {
+  return String(subtitle || "")
+    .split(/,\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+// One embed track -> Spotify-shaped track: details (album, cover, date, number) from the matching
+// Deezer track when there is one, else just what the embed knows. Keeps the real Spotify id.
+async function resolveEmbedTrack(t) {
+  const { pickHit } = require("./deezer.js");
+  const artists = splitArtists(t.subtitle);
+  const spotifyId = String(t.uri || "").split(":").pop();
+  const want = { title: t.title, artist: artists, duration: t.duration };
+  let full = null;
+  try {
+    for (const q of [`artist:"${artists[0] || ""}" track:"${t.title}"`, `${artists[0] || ""} ${t.title}`]) {
+      const d = await deezerGet("https://api.deezer.com/search/track", { q, limit: 10 });
+      const best = pickHit(d && d.data, want);
+      if (best) {
+        full = await deezerTrack(best.hit.id);
+        break;
+      }
+    }
+  } catch (e) {}
+  if (full) {
+    full.id = spotifyId || full.id;
+    full.name = t.title; // Spotify's own title and artists, Deezer's album details
+    if (artists.length) full.artists = artists.map((name) => ({ name }));
+    return full;
+  }
+  return {
+    type: "track",
+    id: spotifyId,
+    name: t.title,
+    artists: artists.map((name) => ({ name })),
+    album: { name: t.title, images: [], release_date: "", artists: [{ name: artists[0] }] },
+    duration_ms: t.duration || 0,
+    track_number: 1,
+    popularity: 0,
+    preview_url: null,
+    external_urls: { spotify: spotifyId ? `https://open.spotify.com/track/${spotifyId}` : "" },
+  };
+}
+
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (i < items.length) {
+        const k = i++;
+        out[k] = await fn(items[k], k);
+      }
+    })
+  );
+  return out;
+}
+
+function embedCover(e) {
+  const src = e?.coverArt?.sources || e?.visualIdentity?.image || [];
+  const best = [...src].sort((a, b) => (b.maxWidth || b.width || 0) - (a.maxWidth || a.width || 0))[0];
+  return best?.url ? [{ url: best.url }] : [];
+}
+
+function embedDate(e) {
+  const d = e?.releaseDate;
+  return (typeof d === "string" ? d : d?.isoString || "").slice(0, 10);
+}
+
 module.exports = class Spotify {
   constructor(details = {}) {
     this.details = details;
@@ -63,12 +220,69 @@ module.exports = class Spotify {
       });
       return response.data.tracks.items;
     } catch (error) {
+      if (isPremiumBlock(error)) {
+        if (!this.warnedPremium) console.error("Spotify API refuses this app (owner needs Premium); using Deezer's catalogue for song details");
+        this.warnedPremium = true;
+        return await deezerSearch(trackName, options.limit || 1);
+      }
       console.error("Search failed:", error.message);
       return [];
     }
   }
 
+  // True when Spotify's Web API refuses this app because its owner has no Premium (checked once per run)
+  async premiumBlocked() {
+    if (this._blocked !== undefined) return this._blocked;
+    this._blocked = false;
+    const token = await this.getToken();
+    if (token === false) return false;
+    try {
+      await axios.get("https://api.spotify.com/v1/tracks/5IfBLN9VPPJOwcKmAZhdXe", {
+        headers: { Authorization: "Bearer " + token },
+        timeout: 15000,
+      });
+    } catch (e) {
+      this._blocked = isPremiumBlock(e);
+      if (this._blocked && !this.warnedPremium) {
+        console.error("Spotify API refuses this app (owner needs Premium); using Spotify's public embed pages + Deezer");
+        this.warnedPremium = true;
+      }
+    }
+    return this._blocked;
+  }
+
+  async embedTrack(trackID) {
+    const e = await embedEntity("track", trackID);
+    if (!e || !e.title) return false;
+    return await resolveEmbedTrack({ uri: "spotify:track:" + trackID, title: e.title, subtitle: (e.artists || []).map((a) => a.name).join(", ") || e.subtitle, duration: e.duration });
+  }
+
+  async embedCollection(kind, id) {
+    const e = await embedEntity(kind, id);
+    if (!e || !Array.isArray(e.trackList)) return false;
+    const list = e.trackList.filter((t) => t && t.title && (t.entityType || "track") === "track");
+    if (kind === "playlist" && e.trackList.length >= 100)
+      console.error(`Spotify's embed page shows only the first 100 tracks of "${e.name || e.title}"; the rest are skipped`);
+    const tracks = await mapLimit(list, 4, (t) => resolveEmbedTrack(t));
+    if (kind === "album") {
+      const images = embedCover(e).length ? embedCover(e) : tracks.find((t) => t.album?.images?.length)?.album.images || [];
+      tracks.forEach((t, i) => (t.track_number = i + 1));
+      return {
+        type: "album",
+        id,
+        name: e.name || e.title,
+        images,
+        release_date: embedDate(e) || tracks[0]?.album?.release_date || "",
+        artists: splitArtists(e.subtitle).map((name) => ({ name })),
+        tracks: { items: tracks },
+      };
+    }
+    return { type: "playlist", id, name: e.name || e.title, images: embedCover(e), tracks: { items: tracks.map((t) => ({ track: t })) } };
+  }
+
   async getTrack(trackID) {
+    if (String(trackID).startsWith(DEEZER_PREFIX)) return await deezerTrack(String(trackID).slice(DEEZER_PREFIX.length));
+    if (await this.premiumBlocked()) return await this.embedTrack(trackID);
     let token = await this.getToken();
     if (token === false) return { token: false };
 
@@ -91,6 +305,7 @@ module.exports = class Spotify {
   }
 
   async getPlaylist(playListID) {
+    if (await this.premiumBlocked()) return await this.embedCollection("playlist", playListID);
     let token = await this.getToken();
     if (token === false) return { token: false };
 
@@ -127,6 +342,7 @@ module.exports = class Spotify {
   }
 
   async getAlbum(albumID) {
+    if (await this.premiumBlocked()) return await this.embedCollection("album", albumID);
     let token = await this.getToken();
     if (token === false) return { token: false };
 
