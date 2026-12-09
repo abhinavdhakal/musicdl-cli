@@ -231,6 +231,9 @@ Check the log file if you encounter any issues with downloads or lyrics.
 
 ## Changelog
 
+### v3.9.1
+- **Fixed**: Deezer catalogue searches pick the hit whose title and artist match (not just the first), reject other versions (live, instrumental, remix...), and when Deezer lacks a song the title/artist still go on to Soulseek/YouTube
+
 ### v3.9.0
 - **New**: `--source deezer` (streamrip + Deezer ARL), usable in any order, e.g. `--source soulseek,deezer,youtube`; `--streamrip`, `--deezer-quality`
 - **New**: Works without Spotify Premium: searches use Deezer's catalogue, Spotify links use the public embed page (playlists: first 100 tracks)

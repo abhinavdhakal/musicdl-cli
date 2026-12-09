@@ -38,7 +38,7 @@ function scoreHit(hit, song) {
   const bad = /\b(live|karaoke|instrumental|cover|tribute|acoustic|remix|sped up|slowed)\b/;
   // only the words Deezer adds to the title count ("Live Forever (Live at Knebworth)" -> "(live at knebworth)")
   const extra = String(hit.title).toLowerCase().replace(String(song.title).toLowerCase(), "");
-  if (bad.test(extra)) score -= 40;
+  if (bad.test(extra)) return null; // another version (live, instrumental, remix, ...) than the one asked for
   if (song.duration && hit.duration) {
     const diff = Math.abs(song.duration / 1000 - hit.duration);
     if (diff > 15) return null;

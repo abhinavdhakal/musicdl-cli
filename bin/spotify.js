@@ -58,13 +58,54 @@ async function deezerTrack(id) {
   }
 }
 
+// A song Deezer doesn't have (e.g. Deezer US calls Suede "The London Suede" and lacks some tracks):
+// carry the wanted title/artist inside the id (hex JSON) so Soulseek/YouTube can still be tried.
+const QUERY_PREFIX = DEEZER_PREFIX + "x";
+function queryTrack(title, artist) {
+  return {
+    type: "track",
+    id: QUERY_PREFIX + Buffer.from(JSON.stringify({ t: title, a: artist })).toString("hex"),
+    name: title,
+    artists: [{ name: artist }],
+    album: { name: title, images: [], release_date: "", artists: [{ name: artist }] },
+    duration_ms: 0,
+    track_number: 1,
+    popularity: 0,
+    preview_url: null,
+    external_urls: { spotify: "" },
+  };
+}
+function decodeQueryTrack(id) {
+  try {
+    const o = JSON.parse(Buffer.from(id.slice(QUERY_PREFIX.length), "hex").toString());
+    return queryTrack(o.t, o.a);
+  } catch (e) {
+    return false;
+  }
+}
+
 async function deezerSearch(text, limit) {
   try {
-    const d = await deezerGet("https://api.deezer.com/search/track", { q: text, limit });
-    const hits = (d && d.data) || [];
-    // full track objects carry the release date, track number and all artists
-    const full = await Promise.all(hits.map((h) => deezerTrack(h.id)));
-    return full.filter(Boolean);
+    const f = (k) => (text.match(new RegExp(k + ':"([^"]*)"')) || [])[1] || "";
+    const title = f("track"), artist = f("artist");
+    if (!title || !artist) {
+      // free text: Deezer's own ranking
+      const d = await deezerGet("https://api.deezer.com/search/track", { q: text, limit });
+      const full = await Promise.all(((d && d.data) || []).map((h) => deezerTrack(h.id)));
+      return full.filter(Boolean);
+    }
+    // track:"..." artist:"...": the hit whose title and artist really match, else the query itself
+    const { pickHit } = require("./deezer.js");
+    const want = { title, artist: [artist] };
+    for (const q of [text, `${artist} ${title}`]) {
+      const d = await deezerGet("https://api.deezer.com/search/track", { q, limit: 15 });
+      const best = pickHit(d && d.data, want);
+      if (best) {
+        const full = await deezerTrack(best.hit.id);
+        if (full) return [full];
+      }
+    }
+    return [queryTrack(title, artist)];
   } catch (e) {
     console.error("Deezer search failed:", e.message);
     return [];
@@ -281,6 +322,7 @@ module.exports = class Spotify {
   }
 
   async getTrack(trackID) {
+    if (String(trackID).startsWith(QUERY_PREFIX)) return decodeQueryTrack(String(trackID));
     if (String(trackID).startsWith(DEEZER_PREFIX)) return await deezerTrack(String(trackID).slice(DEEZER_PREFIX.length));
     if (await this.premiumBlocked()) return await this.embedTrack(trackID);
     let token = await this.getToken();
